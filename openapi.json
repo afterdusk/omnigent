@@ -2576,10 +2576,14 @@
             "title": "Name",
             "type": "string"
           },
-          "notifications": {
-            "default": true,
-            "title": "Notifications",
-            "type": "boolean"
+          "overlap_mode": {
+            "default": "allow",
+            "enum": [
+              "allow",
+              "skip"
+            ],
+            "title": "Overlap Mode",
+            "type": "string"
           },
           "permission_mode": {
             "anyOf": [
@@ -8436,15 +8440,17 @@
             "title": "Scheduled Task Mcp Services",
             "type": "boolean"
           },
-          "scheduled_task_notifications": {
-            "default": true,
-            "title": "Scheduled Task Notifications",
-            "type": "boolean"
-          },
           "scheduled_task_one_time": {
             "default": false,
             "title": "Scheduled Task One Time",
             "type": "boolean"
+          },
+          "scheduled_task_overlap_modes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Scheduled Task Overlap Modes",
+            "type": "array"
           },
           "scheduled_task_projects": {
             "default": false,
@@ -16240,16 +16246,20 @@
             ],
             "title": "Name"
           },
-          "notifications": {
+          "overlap_mode": {
             "anyOf": [
               {
-                "type": "boolean"
+                "enum": [
+                  "allow",
+                  "skip"
+                ],
+                "type": "string"
               },
               {
                 "type": "null"
               }
             ],
-            "title": "Notifications"
+            "title": "Overlap Mode"
           },
           "permission_mode": {
             "anyOf": [
