@@ -1744,12 +1744,11 @@ describe("Composer slash-command menu", () => {
     permissionLevel: number | null = null,
   ) {
     const props = renderSessionComposer(harness, advertised, strict, permissionLevel);
-    const listLoops = vi.spyOn(sessionTimersApi, "listSessionLoops").mockResolvedValue([]);
     const stopLoop = vi.spyOn(sessionTimersApi, "stopSessionLoop").mockResolvedValue(running);
     const cancelTimer = vi.spyOn(sessionTimersApi, "cancelSessionTimer").mockResolvedValue(true);
     const setTimer = vi.spyOn(sessionTimersApi, "setSessionTimer").mockResolvedValue(savedLoop);
     const sendPrompt = vi.spyOn(sessionTimersApi, "sendLoopPrompt").mockResolvedValue(undefined);
-    return { listLoops, stopLoop, cancelTimer, setTimer, sendPrompt, onSend: props.onSend };
+    return { stopLoop, cancelTimer, setTimer, sendPrompt, onSend: props.onSend };
   }
   const savesTimers = { session_timers: true, session_loops: true, session_loop_creation: true };
   const armed = { seconds: 300, repeat: true, note: "check CI", origin: "loop" };
@@ -1815,7 +1814,7 @@ describe("Composer slash-command menu", () => {
 
   it.each([
     ["one loop", "st_old", "Loop stopped."],
-    ["no loop", null, "You have no loop in this session. Use /loop list to see all loops."],
+    ["no loop", null, "No loop is running in this session."],
   ] as const)(
     "/loop stop asks the server to stop the session's loop (%s)",
     async (_, running, hint) => {
@@ -1828,33 +1827,20 @@ describe("Composer slash-command menu", () => {
     },
   );
 
-  it("an editor lists shared loops and stops a selected one with creation disabled", async () => {
-    const { listLoops, stopLoop, setTimer, sendPrompt, onSend } = renderLoopComposer(
+  it("an editor stops the shared loop with creation disabled", async () => {
+    const { stopLoop, setTimer, sendPrompt, onSend } = renderLoopComposer(
       "claude-sdk",
       { ...savesTimers, session_loop_creation: false },
       "st_other",
       false,
       2,
     );
-    listLoops.mockResolvedValueOnce([
-      {
-        timerId: "st_other",
-        prompt: "check CI",
-        intervalSeconds: 300,
-        createdBy: "other@example.com",
-        state: "paused",
-      },
-    ]);
-    submitLoop("/loop list");
-    const hint = await screen.findByText(/Stop: \/loop stop st_other/);
-    expect(hint).toHaveTextContent("check CI");
-    expect(hint).toHaveTextContent("Every 5m · other@example.com · paused");
-    expect(listLoops).toHaveBeenCalledExactlyOnceWith("conv_test");
-    submitLoop("/loop stop st_other");
+    stopLoop.mockResolvedValueOnce("st_other").mockResolvedValue(null);
+    submitLoop("/loop stop");
     expect(await screen.findByText("Loop stopped.")).toBeVisible();
-    expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test", "st_other");
-    submitLoop("/loop list");
-    expect(await screen.findByText("No loops are running in this session.")).toBeVisible();
+    expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");
+    submitLoop("/loop stop");
+    expect(await screen.findByText("No loop is running in this session.")).toBeVisible();
     expect(setTimer).not.toHaveBeenCalled();
     expect(sendPrompt).not.toHaveBeenCalled();
     expect(onSend).not.toHaveBeenCalled();
@@ -1948,27 +1934,34 @@ describe("Composer slash-command menu", () => {
   it.each([
     ["timers disabled", { session_loops: true }],
     ["creation disabled", { ...savesTimers, session_loop_creation: false }],
-  ])(
-    "native /loop passes through with %s while management stays available",
-    async (_, advertised) => {
-      const { stopLoop, setTimer, onSend } = renderLoopComposer(
-        "claude-native",
-        advertised,
-        "st_old",
-      );
-      fireEvent.change(textarea(), { target: { value: "/lo" } });
-      expect(screen.queryByTestId("slash-menu-item-loop")).toBeNull();
-      for (const text of ["/loop 5m check CI", "/loop check the deploy", "/loop"]) {
-        submitLoop(text);
-        expect(onSend).toHaveBeenLastCalledWith(text, undefined);
-      }
-      expect(setTimer).not.toHaveBeenCalled();
-      submitLoop("/loop stop");
-      expect(await screen.findByText("Loop stopped.")).toBeVisible();
-      expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");
-      expect(onSend).toHaveBeenCalledTimes(3);
-    },
-  );
+  ])("native /loop passes through with %s while stop stays available", async (_, advertised) => {
+    const { stopLoop, setTimer, onSend } = renderLoopComposer(
+      "claude-native",
+      advertised,
+      "st_old",
+    );
+    fireEvent.change(textarea(), { target: { value: "/lo" } });
+    expect(screen.queryByTestId("slash-menu-item-loop")).toBeNull();
+    const nativeInputs = [
+      "/loop 5m check CI",
+      "/loop check the deploy",
+      "/loop",
+      "/loop list",
+      "/loop status",
+      "/loop list open PRs and summarize",
+      "/loop stop st_other",
+      "/loop stop a b",
+    ];
+    for (const text of nativeInputs) {
+      submitLoop(text);
+      expect(onSend).toHaveBeenLastCalledWith(text, undefined);
+    }
+    expect(setTimer).not.toHaveBeenCalled();
+    submitLoop("/loop stop");
+    expect(await screen.findByText("Loop stopped.")).toBeVisible();
+    expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");
+    expect(onSend).toHaveBeenCalledTimes(nativeInputs.length);
+  });
 
   it("/loop says when the refused first run's cleanup failed, or what it had replaced", async () => {
     const { cancelTimer, setTimer, sendPrompt } = renderLoopComposer("claude-sdk", savesTimers);

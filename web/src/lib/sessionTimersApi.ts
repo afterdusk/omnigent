@@ -12,7 +12,7 @@ export interface SessionTimer {
   /** UTC ISO time of the first firing. */
   fireAt: string;
   intervalSeconds: number | null;
-  /** For a loop, the caller's previous loop in the session that this one replaced. */
+  /** For a loop, the previous loop in the session that this one replaced. */
   replacedTimerId: string | null;
 }
 
@@ -22,52 +22,6 @@ export interface SetSessionTimerInput {
   /** The prompt the loop repeats. */
   note: string;
   origin: string;
-}
-
-export interface SessionLoop {
-  timerId: string;
-  prompt: string;
-  intervalSeconds: number;
-  createdBy: string | null;
-  state: "active" | "paused";
-}
-
-/** Inspect recurring prompts using the session's read permission. */
-export async function listSessionLoops(sessionId: string): Promise<SessionLoop[]> {
-  const loops: SessionLoop[] = [];
-  let cursor: string | null = null;
-  // Each page's cursor comes from the previous response.
-  /* oxlint-disable no-await-in-loop */
-  do {
-    const after = cursor === null ? "" : `&after=${encodeURIComponent(cursor)}`;
-    // Each request bounds both the label scan and the task lookup.
-    const res = await authenticatedFetch(
-      `/v1/sessions/${encodeURIComponent(sessionId)}/timers?origin=${LOOP_TIMER_ORIGIN}${after}`,
-    );
-    if (!res.ok) throw await apiErrorFromResponse(res);
-    const body: {
-      next_cursor?: string | null;
-      loops: {
-        timer_id: string;
-        prompt: string;
-        interval_seconds: number;
-        created_by: string | null;
-        state: "active" | "paused";
-      }[];
-    } = await res.json();
-    loops.push(
-      ...body.loops.map((loop) => ({
-        timerId: loop.timer_id,
-        prompt: loop.prompt,
-        intervalSeconds: loop.interval_seconds,
-        createdBy: loop.created_by,
-        state: loop.state,
-      })),
-    );
-    cursor = body.next_cursor ?? null;
-  } while (cursor !== null);
-  /* oxlint-enable no-await-in-loop */
-  return loops;
 }
 
 export const TIMER_NOT_SAVED_CODE = "timer_not_saved";
@@ -168,25 +122,23 @@ export async function cancelSessionTimer(sessionId: string, timerId: string): Pr
 
 async function deleteSessionLoop(
   sessionId: string,
-  timerId?: string,
 ): Promise<{ timer_id?: string | null; status?: string }> {
-  const target = timerId === undefined ? "" : `/${encodeURIComponent(timerId)}`;
   const res = await authenticatedFetch(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/timers${target}?origin=${LOOP_TIMER_ORIGIN}`,
+    `/v1/sessions/${encodeURIComponent(sessionId)}/timers?origin=${LOOP_TIMER_ORIGIN}`,
     { method: "DELETE" },
   );
   if (!res.ok) throw await apiErrorFromResponse(res);
   return (await res.json()) as { timer_id?: string | null; status?: string };
 }
 
-/** Stop a selected loop, or the caller's slot when no ID is supplied. Requires session edit access. */
-export async function stopSessionLoop(sessionId: string, timerId?: string): Promise<string | null> {
-  const body = await deleteSessionLoop(sessionId, timerId);
+/** Stop the session's shared loop. Requires session edit access. */
+export async function stopSessionLoop(sessionId: string): Promise<string | null> {
+  const body = await deleteSessionLoop(sessionId);
   return typeof body.timer_id === "string" ? body.timer_id : null;
 }
 
 /**
- * Stop the caller's loop in a session they were moved on from. Resolves whether the
+ * Stop the shared loop in a session the viewer was moved on from. Resolves whether the
  * session had one: stopped by this call, or already retired there by the scheduler.
  */
 export async function stopSupersededSessionLoop(sessionId: string): Promise<boolean> {

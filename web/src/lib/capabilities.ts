@@ -371,7 +371,7 @@ export interface ServerInfo {
    */
   session_timers?: boolean;
   /**
-   * True when a `/loop` timer replaces the caller's running loop in the session and
+   * True when a `/loop` timer replaces the running loop in the session and
    * `DELETE /v1/sessions/{id}/timers?origin=loop` stops it; absent on older servers (off).
    */
   session_loops?: boolean;

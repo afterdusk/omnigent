@@ -1,4 +1,4 @@
-/** Parsing for recurring prompt creation, inspection, and cancellation. */
+/** Parsing for recurring prompt creation and cancellation. */
 
 /** The server saves timers of at least this many seconds (its `DURABLE_TIMER_MIN_SECONDS`). */
 export const LOOP_MIN_SECONDS = 120;
@@ -11,15 +11,14 @@ export function looksLikeCommand(prompt: string): boolean {
 }
 
 export const LOOP_USAGE =
-  "Usage: /loop <interval> <prompt> (e.g. /loop 5m check the deploy), /loop list, or /loop stop [id]";
+  "Usage: /loop <interval> <prompt> (e.g. /loop 5m check the deploy), or /loop stop";
 
 const INTERVAL_PATTERN = /^(\d+)([smhd])$/i;
 const UNIT_SECONDS: Readonly<Record<string, number>> = { s: 1, m: 60, h: 3600, d: 86400 };
 
 export type LoopCommand =
   | { kind: "start"; seconds: number; interval: string; prompt: string }
-  | { kind: "list" }
-  | { kind: "stop"; timerId?: string }
+  | { kind: "stop" }
   | { kind: "error"; message: string };
 
 /**
@@ -48,22 +47,14 @@ export function formatLoopInterval(seconds: number): string {
 
 /**
  * Parse the text after `/loop`: a leading interval token followed by the prompt,
- * or `list` or `stop [id]` to manage the session's loops.
+ * or `stop` to cancel the session's loop.
  */
 export function parseLoopCommand(args: string): LoopCommand {
   const text = args.trim();
   if (text === "") return { kind: "error", message: LOOP_USAGE };
   const [first, ...rest] = text.split(/\s+/);
-  if (first.toLowerCase() === "list") {
-    return rest.length === 0
-      ? { kind: "list" }
-      : { kind: "error", message: "/loop list does not accept arguments" };
-  }
   if (first.toLowerCase() === "stop") {
-    if (rest.length === 0) return { kind: "stop" };
-    return rest.length === 1
-      ? { kind: "stop", timerId: rest[0] }
-      : { kind: "error", message: "Usage: /loop stop [id]" };
+    return rest.length === 0 ? { kind: "stop" } : { kind: "error", message: "Usage: /loop stop" };
   }
   const seconds = parseLoopInterval(first);
   if (seconds === null) {

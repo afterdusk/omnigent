@@ -42,6 +42,7 @@
 //     stream, fetches the items snapshot, and merges into blocks
 //     deduping by item id.
 
+import { getCachedServerInfo } from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
 import type {
@@ -9197,20 +9198,21 @@ function committedUserBlock(
 
 /**
  * A superseded session runs no loop, and the one that continues it starts without
- * one, so stop this user's loop there now and say so. Best-effort.
+ * one, so stop the source session's loop now and say so. Best-effort.
  */
 function reportLoopStoppedBySupersession(sessionId: string): void {
+  if (getCachedServerInfo()?.session_loops !== true) return;
   // Queued behind a /loop this tab is still arming in that session.
   runSessionTimerMutation(sessionId, () => stopSupersededSessionLoop(sessionId))
     .then((hadLoop) => {
       if (!hadLoop) return;
       toast.info(
-        "Your loop stopped when this chat moved to a new session. Run /loop again to restart it.",
+        "The loop stopped when this chat moved to a new session. Run /loop again to restart it.",
         { id: `loop-stopped-${sessionId}` },
       );
     })
     .catch(() => {
-      // An older server or a session that is gone has no loop to report.
+      // Cleanup failure must not block the redirect.
     });
 }
 

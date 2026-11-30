@@ -139,7 +139,6 @@ import { type ComposerSendOptions, shouldQueueSend } from "@/lib/messageQueue";
 import { formatLoopInterval, looksLikeCommand, parseLoopCommand } from "@/lib/loopCommand";
 import {
   cancelSessionTimer,
-  listSessionLoops,
   LOOP_TIMER_ORIGIN,
   runSessionTimerMutation,
   sendLoopPrompt,
@@ -3080,7 +3079,7 @@ function ComposerImpl(
     composerServerInfo.session_timers === true &&
     composerServerInfo.session_loop_creation === true;
   const handlesLoopCommand = (args: string) =>
-    showLoop && (loopCreationEnabled || /^(?:list|stop)(?:\s|$)/i.test(args.trim()));
+    showLoop && (loopCreationEnabled || parseLoopCommand(args).kind === "stop");
   // The /loop handler settles after the user may have switched sessions or typed again.
   const composerSessionIdRef = useRef(composerSessionId);
   // A /loop failure may land after the chat surface unmounted (the terminal view).
@@ -3690,36 +3689,12 @@ function ComposerImpl(
           if (composerSessionIdRef.current === loopSessionId) setCommandError(hint);
         };
         void runSessionTimerMutation(loopSessionId, async () => {
-          if (command.kind === "list") {
-            const loops = await listSessionLoops(loopSessionId);
-            report(
-              loops.length === 0
-                ? "No loops are running in this session."
-                : loops
-                    .map(
-                      (loop) =>
-                        `${loop.prompt}\nEvery ${formatLoopInterval(loop.intervalSeconds)} · ` +
-                        `${loop.createdBy ?? "local user"}${loop.state === "paused" ? " · paused" : ""}\n` +
-                        `Stop: /loop stop ${loop.timerId}`,
-                    )
-                    .join("\n\n"),
-            );
-            return;
-          }
           if (command.kind === "stop") {
-            const stopped =
-              command.timerId === undefined
-                ? await stopSessionLoop(loopSessionId)
-                : await stopSessionLoop(loopSessionId, command.timerId);
-            report(
-              stopped === null
-                ? "You have no loop in this session. Use /loop list to see all loops."
-                : "Loop stopped.",
-            );
+            const stopped = await stopSessionLoop(loopSessionId);
+            report(stopped === null ? "No loop is running in this session." : "Loop stopped.");
             return;
           }
-          // The server replaces the caller's running loop in this session, so one
-          // runs per user per session however many tabs arm one.
+          // The server shares one slot across tabs and editors.
           report("Saving loop; waiting for the server to confirm…");
           const timer = await setSessionTimer(loopSessionId, {
             seconds: command.seconds,

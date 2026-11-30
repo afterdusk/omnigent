@@ -15,6 +15,7 @@
 // Session metadata and item pages are shimmed through `seedSession`
 // helpers so tests can model capped snapshots and full transcripts.
 
+import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
 
@@ -177,8 +178,13 @@ vi.mock("@/lib/identity", async (importOriginal) => {
   };
 });
 
-/** Stub whether the session a viewer was moved on from had a loop of theirs to stop. */
-function stubLoopStop(hadLoop: boolean | Error) {
+/** Stub whether the session a viewer was moved on from had a loop to stop. */
+function stubLoopStop(hadLoop: boolean | Error, loopSupport: boolean | null = true) {
+  const serverInfo = vi.spyOn(capabilities, "getCachedServerInfo").mockReturnValue({
+    ...capabilities.FALLBACK_SERVER_INFO,
+    session_loops: loopSupport ?? undefined,
+    session_loop_creation: false,
+  });
   const stop = vi.spyOn(sessionTimersApi, "stopSupersededSessionLoop");
   if (hadLoop instanceof Error) stop.mockRejectedValue(hadLoop);
   else stop.mockResolvedValue(hadLoop);
@@ -186,6 +192,7 @@ function stubLoopStop(hadLoop: boolean | Error) {
   onTestFinished(() => {
     stop.mockRestore();
     info.mockRestore();
+    serverInfo.mockRestore();
   });
   return { stop, info };
 }
@@ -9296,7 +9303,7 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
     });
 
     it.each(["clear", "rewind"] as const)(
-      "stops the viewer's loop in a session a /%s moved them on from, and says so",
+      "stops the source session's loop after /%s and says so",
       async (reason) => {
         const { stop, info } = stubLoopStop(true);
         useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
@@ -9309,14 +9316,14 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         await vi.waitFor(() => expect(info).toHaveBeenCalledTimes(1));
         expect(stop).toHaveBeenCalledExactlyOnceWith("conv_old");
         expect(info.mock.calls[0]?.[0]).toBe(
-          "Your loop stopped when this chat moved to a new session. Run /loop again to restart it.",
+          "The loop stopped when this chat moved to a new session. Run /loop again to restart it.",
         );
       },
     );
 
     it.each([
-      ["the viewer had no loop there", false],
-      ["the server can't say, as an older one can't", new Error("Not Found")],
+      ["the session had no loop", false],
+      ["cleanup failed", new Error("Not Found")],
     ])("says nothing about a loop when %s", async (_, answer) => {
       const { stop, info } = stubLoopStop(answer);
       useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
@@ -9330,6 +9337,21 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       await tick();
       expect(info).not.toHaveBeenCalled();
       // The redirect never waits on it.
+      expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+    });
+
+    it.each([false, null])("redirects without loop cleanup when support is %s", async (support) => {
+      const { stop, info } = stubLoopStop(true, support);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      handleSessionEvent({
+        type: "session_superseded",
+        conversationId: "conv_old",
+        targetConversationId: "conv_new",
+        reason: "clear",
+      });
+      await tick();
+      expect(stop).not.toHaveBeenCalled();
+      expect(info).not.toHaveBeenCalled();
       expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
     });
 
@@ -9429,7 +9451,7 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
     it.each([
       ["once, from the reply, when the live redirect was missed", false, 1],
       ["once more, to no effect, when the live redirect lands after the reply", true, 2],
-    ])("reports the viewer's stopped loop %s", async (_, lateRedirect, asked) => {
+    ])("reports the session's stopped loop %s", async (_, lateRedirect, asked) => {
       const { stop, info } = stubLoopStop(true);
       // A second ask finds the loop already stopped.
       stop.mockResolvedValueOnce(true).mockResolvedValue(false);
@@ -9519,7 +9541,7 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
     it.each([
       ["from its reply", null, 1],
       ["only once when the live redirect already did", "conv_new", 0],
-    ])("reports the viewer's stopped loop %s", async (_, pending, asked) => {
+    ])("reports the session's stopped loop %s", async (_, pending, asked) => {
       onTestFinished(() => {
         clearSessionDrafts();
         useChatStore.setState({ rewindPrefill: null });

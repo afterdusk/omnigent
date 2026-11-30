@@ -59,18 +59,12 @@ describe("parseLoopCommand", () => {
     expect(parseLoopCommand("STOP")).toEqual({ kind: "stop" });
   });
 
-  it("accepts a selected loop ID and listing, while rejecting extra arguments", () => {
-    expect(parseLoopCommand("stop st_other")).toEqual({ kind: "stop", timerId: "st_other" });
-    expect(parseLoopCommand("LIST")).toEqual({ kind: "list" });
-    expect(parseLoopCommand("list extra")).toEqual({
-      kind: "error",
-      message: "/loop list does not accept arguments",
-    });
-    expect(parseLoopCommand("stop st_one st_two")).toEqual({
-      kind: "error",
-      message: "Usage: /loop stop [id]",
-    });
-  });
+  it.each(["list", "status", "list extra", "stop st_other", "stop st_one st_two"])(
+    "rejects unsupported management syntax: %s",
+    (args) => {
+      expect(parseLoopCommand(args)).toMatchObject({ kind: "error" });
+    },
+  );
 
   it("shows usage for an empty command", () => {
     expect(parseLoopCommand("   ")).toEqual({ kind: "error", message: LOOP_USAGE });
