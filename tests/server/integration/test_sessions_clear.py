@@ -46,8 +46,8 @@ from omnigent.server.scheduled.dispatch_scheduler import StartupLease
 from omnigent.server.scheduled.fire import ClaimedRunExecutor, FireDeps
 from omnigent.server.scheduled.schedule import next_scheduled_time, timer_rule
 from omnigent.stores.conversation_store import (
+    LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
-    loop_timer_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -243,7 +243,7 @@ async def test_claude_sdk_clear_moves_to_a_fresh_session_on_the_same_placement(
     sandbox_labels = {**managed_repo_labels(repos), REQUESTED_HOST_ID_LABEL_KEY: _HOST_ID}
     store.set_labels(source_id, sandbox_labels)
     # A /loop running in the source: its viewers are about to move on.
-    store.set_labels(source_id, {loop_timer_label_key(None): "st_loop"})
+    store.set_labels(source_id, {LOOP_TIMER_LABEL_KEY: "st_loop"})
     store.update_conversation(
         source_id, cost_control_mode_override="on", subagent_routing_override="on"
     )
@@ -515,7 +515,7 @@ async def test_session_move_succeeds_when_loop_cleanup_fails(
     resolve_harness_as(monkeypatch, "claude-sdk")
     store = SqlAlchemyConversationStore(db_uri)
     source_id = await create_placed_session(client, store)
-    label = loop_timer_label_key(None)
+    label = LOOP_TIMER_LABEL_KEY
     if has_loop:
         store.set_labels(source_id, {label: "st_loop"})
     set_labels = SqlAlchemyConversationStore.set_labels
@@ -613,7 +613,7 @@ async def test_clear_retires_a_loop_only_after_successful_handoff(
         kind="timer",
         schedule_anchor=now - 120,
     )
-    conversations.arm_loop(source, None, task_id)
+    conversations.arm_loop(source, task_id)
     # Capture delivery at the runner boundary. The route, claim, lease and stores are real.
     dispatch = AsyncMock()
     executor = ClaimedRunExecutor(

@@ -55,8 +55,8 @@ from omnigent.server.scheduled.workflow_automations import (
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
+    LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
-    loop_timer_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -8183,7 +8183,7 @@ async def test_turning_timers_off_stops_new_ones_but_still_cancels_existing_ones
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
-async def test_a_loop_replaces_the_callers_loop_and_stops_on_request(
+async def test_a_loop_replaces_the_sessions_loop_and_any_editor_can_stop_it(
     auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from omnigent.stores.conversation_store import sqlalchemy_store as conversation_sql
@@ -8227,8 +8227,7 @@ async def test_a_loop_replaces_the_callers_loop_and_stops_on_request(
         "check CI",
         f"[System: timer {agent_timer['timer_id']} fired]",
     )
-    # One loop per user per session: a new loop replaces the caller's, which the
-    # session remembers for them, and a collaborator's loop is their own.
+    # Every editor shares the same slot; replacement adopts the new creator.
     second = await saved({"seconds": 120, "repeat": True, "note": "again", "origin": "loop"})
     assert second["replaced_timer_id"] == first["timer_id"]
     # The store hides a deleted task.
@@ -8237,35 +8236,35 @@ async def test_a_loop_replaces_the_callers_loop_and_stops_on_request(
     bobs = await saved(
         {"seconds": 300, "repeat": True, "note": "mine", "origin": "loop"}, "bob@example.com"
     )
-    assert bobs["replaced_timer_id"] is None
-    assert store.get(second["timer_id"]).state == "active"
-    # An editor can stop another creator's loop without disturbing their own slot.
-    listed = await auth_client.get(
-        f"/v1/sessions/{session_id}/timers?origin=loop", headers=_headers("bob@example.com")
-    )
-    assert {loop["timer_id"] for loop in listed.json()["loops"]} == {
-        second["timer_id"],
+    assert bobs["replaced_timer_id"] == second["timer_id"]
+    assert store.get(second["timer_id"]) is None
+    assert store.get(bobs["timer_id"]).user_id == "bob@example.com"
+    assert {task.id for task in store.list(kinds=("timer",))} == {
+        agent_timer["timer_id"],
         bobs["timer_id"],
     }
+    # Cleanup for an earlier first send must leave the replacement alone.
+    stale_cleanup = await auth_client.delete(
+        f"/v1/sessions/{session_id}/timers/{second['timer_id']}?origin=loop",
+        headers=_headers(),
+    )
+    assert stale_cleanup.status_code == 404, stale_cleanup.text
     assert (await stop(origin="cron")).status_code == 400
     assert (await stop()).status_code == 400
-    stopped = await auth_client.delete(
-        f"/v1/sessions/{session_id}/timers/{second['timer_id']}?origin=loop",
-        headers=_headers("bob@example.com"),
-    )
+    stopped = await stop(origin="loop")
     assert stopped.status_code == 200, stopped.text
-    assert stopped.json() == {"timer_id": second["timer_id"], "status": "cancelled"}
-    assert (await stop(origin="loop")).json() == {"timer_id": None, "status": "none"}
+    assert stopped.json() == {"timer_id": bobs["timer_id"], "status": "cancelled"}
+    assert (await stop("bob@example.com", origin="loop")).json() == {
+        "timer_id": None,
+        "status": "none",
+    }
     # A loop the scheduler retired first, as it does once the session is superseded,
     # is still one the session remembered: the reply says so, once.
     third = await saved({"seconds": 300, "repeat": True, "note": "third", "origin": "loop"})
     assert store.delete(third["timer_id"])
     assert (await stop(origin="loop")).json() == {"timer_id": None, "status": "retired"}
     assert (await stop(origin="loop")).json() == {"timer_id": None, "status": "none"}
-    assert {task.id for task in store.list(kinds=("timer",))} == {
-        agent_timer["timer_id"],
-        bobs["timer_id"],
-    }
+    assert [task.id for task in store.list(kinds=("timer",))] == [agent_timer["timer_id"]]
     # A user without access to the session is refused as for every timer call, and a
     # read-only collaborator can neither arm nor stop.
     _make_user(db_uri, "carol@example.com")
@@ -8283,21 +8282,20 @@ async def test_a_loop_replaces_the_callers_loop_and_stops_on_request(
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
 @pytest.mark.parametrize(
-    "level,list_status,cancel_status",
+    "level,cancel_status",
     [
-        (None, 404, 404),
-        (LEVEL_READ, 200, 403),
-        (LEVEL_EDIT, 200, 200),
-        (LEVEL_MANAGE, 200, 200),
-        (LEVEL_OWNER, 200, 200),
+        (None, 404),
+        (LEVEL_READ, 403),
+        (LEVEL_EDIT, 200),
+        (LEVEL_MANAGE, 200),
+        (LEVEL_OWNER, 200),
     ],
 )
-async def test_session_access_controls_loop_visibility_and_cancellation(
+async def test_session_access_controls_loop_cancellation(
     auth_app: FastAPI,
     auth_client: httpx.AsyncClient,
     db_uri: str,
     level: int | None,
-    list_status: int,
     cancel_status: int,
 ) -> None:
     """Loop management follows session access while ordinary timers remain creator-only."""
@@ -8317,23 +8315,11 @@ async def test_session_access_controls_loop_visibility_and_cancellation(
     ordinary = await auth_client.post(url, json={"seconds": 300}, headers=_headers())
     assert ordinary.status_code == 201, ordinary.text
     ordinary_id = ordinary.json()["timer_id"]
-    # Inspection and cleanup remain available after the creation flag is disabled.
+    # Cleanup remains available after the creation flag is disabled.
     auth_app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": "automations_v2,session_timers"}
     )
     headers = _headers("bob@example.com")
-    listed = await auth_client.get(f"{url}?origin=loop", headers=headers)
-    assert listed.status_code == list_status, listed.text
-    if list_status == 200:
-        assert listed.json()["loops"] == [
-            {
-                "timer_id": timer_id,
-                "prompt": "check CI",
-                "interval_seconds": 300,
-                "created_by": "alice@example.com",
-                "state": "active",
-            }
-        ]
     # Even the creator's /loop-specific cancellation cannot cancel an ordinary timer.
     refused = await auth_client.delete(f"{url}/{ordinary_id}?origin=loop", headers=_headers())
     assert refused.status_code == 404, refused.text
@@ -8350,76 +8336,10 @@ async def test_session_access_controls_loop_visibility_and_cancellation(
     labels = SqlAlchemyConversationStore(db_uri).get_conversation(session_id).labels
     if cancel_status == 200:
         assert store.get(timer_id) is None
-        assert loop_timer_label_key("alice@example.com") not in labels
-        assert (await auth_client.get(f"{url}?origin=loop", headers=headers)).json() == {
-            "loops": [],
-            "next_cursor": None,
-        }
+        assert LOOP_TIMER_LABEL_KEY not in labels
     else:
         assert store.get(timer_id).state == "active"
-        assert labels[loop_timer_label_key("alice@example.com")] == timer_id
-
-
-@pytest.mark.parametrize("auth_app", [True], indirect=True)
-async def test_loop_listing_pages_stale_slots_and_batches_reads(
-    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    session_id = _owned_session(db_uri)
-    url = f"/v1/sessions/{session_id}/timers"
-    loops = set()
-    for user in ("alice@example.com", "bob@example.com"):
-        if user != "alice@example.com":
-            _make_user(db_uri, user)
-            SqlAlchemyPermissionStore(db_uri).grant(user, session_id, LEVEL_EDIT)
-        reply = await auth_client.post(
-            url,
-            json={"seconds": 300, "repeat": True, "note": "check CI", "origin": "loop"},
-            headers=_headers(user),
-        )
-        assert reply.status_code == 201, reply.text
-        loops.add(reply.json()["timer_id"])
-    conversations = SqlAlchemyConversationStore(db_uri)
-    conversations.set_labels(session_id, {"omnigent.loop_timer.0000000000000000": "1" * 32})
-    get_many = SqlAlchemyScheduledTaskStore.get_many
-    batches = []
-
-    def batch(self: Any, ids: list[str]) -> Any:
-        batches.append(ids)
-        return get_many(self, ids)
-
-    monkeypatch.setattr(SqlAlchemyScheduledTaskStore, "get_many", batch)
-    cursor = None
-    found = []
-    for page in range(3):
-        params = {"origin": "loop", "limit": 1}
-        if cursor is not None:
-            params["after"] = cursor
-        reply = await auth_client.get(url, params=params, headers=_headers())
-        assert reply.status_code == 200, reply.text
-        body = reply.json()
-        if page == 0:
-            assert body["loops"] == []
-            assert body["next_cursor"] is not None
-        found.extend(loop["timer_id"] for loop in body["loops"])
-        cursor = body["next_cursor"]
-    assert cursor is None
-    assert set(found) == loops and len(found) == 2
-    assert len(batches) == 3 and all(len(ids) == 1 for ids in batches)
-    assert (
-        await auth_client.get(url, params={"origin": "loop", "limit": 101}, headers=_headers())
-    ).status_code == 422
-
-    # Clear/rewind can commit its marker after authorization but before the page read.
-    list_labels = SqlAlchemyConversationStore.list_labels
-
-    def supersede_before_page(self: Any, *args: Any, **kwargs: Any) -> Any:
-        self.set_labels(session_id, {LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1"})
-        return list_labels(self, *args, **kwargs)
-
-    monkeypatch.setattr(SqlAlchemyConversationStore, "list_labels", supersede_before_page)
-    reply = await auth_client.get(url, params={"origin": "loop"}, headers=_headers())
-    assert reply.status_code == 200, reply.text
-    assert reply.json() == {"loops": [], "next_cursor": None}
+        assert labels[LOOP_TIMER_LABEL_KEY] == timer_id
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
@@ -8446,9 +8366,9 @@ async def test_replacement_keeps_named_candidate_when_commit_ack_and_read_fail(
         failure.setattr(SqlAlchemyConversationStore, "get_labels", fail_read)
         with pytest.raises(RuntimeError, match="slot read failed"):
             await auth_client.post(url, json=body, headers=_headers())
-    assert reads == [(loop_timer_label_key("alice@example.com"),)]
+    assert reads == [(LOOP_TIMER_LABEL_KEY,)]
     named = SqlAlchemyConversationStore(db_uri).get_conversation(session_id).labels
-    second = named[loop_timer_label_key("alice@example.com")]
+    second = named[LOOP_TIMER_LABEL_KEY]
     assert second != first
     assert SqlAlchemyScheduledTaskStore(db_uri).get(second).state == "paused"
     stopped = await auth_client.delete(url, params={"origin": "loop"}, headers=_headers())
@@ -8496,7 +8416,7 @@ async def test_a_loop_a_failed_replace_or_stop_leaves_behind_is_one_the_session_
     session_id = _owned_session(db_uri)
     store = SqlAlchemyScheduledTaskStore(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
-    label = loop_timer_label_key("alice@example.com")
+    label = LOOP_TIMER_LABEL_KEY
 
     async def arm(note: str) -> httpx.Response:
         return await auth_client.post(
@@ -8567,7 +8487,7 @@ async def test_a_loops_label_stays_on_the_server_and_goes_when_the_loop_does(
     must not prevent the native session's redirect."""
     session_id = _owned_session(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
-    label = loop_timer_label_key("alice@example.com")
+    label = LOOP_TIMER_LABEL_KEY
 
     async def arm() -> str:
         resp = await auth_client.post(
@@ -8724,22 +8644,29 @@ async def test_supersession_fences_an_in_flight_loop_arm(
     labels = conversations.get_conversation(session_id).labels
     assert LOOP_TIMER_SUPERSEDED_LABEL_KEY in labels
     # The refused arm never swapped the pointer. The fence retires the old task.
-    assert labels.get(loop_timer_label_key("alice@example.com")) == earlier
+    assert labels.get(LOOP_TIMER_LABEL_KEY) == earlier
     assert [task.id for task in tasks.list(kinds=("timer",))] == ([earlier] if replacing else [])
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("second_user", ["alice@example.com", "bob@example.com"])
 async def test_loops_armed_at_once_in_one_session_leave_one_running(
-    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    second_user: str,
 ) -> None:
-    """Two tabs arming together end with one loop: whichever saved second replaced the first."""
+    """Concurrent arms share one slot, whether from the same or different editors."""
     session_id = _owned_session(db_uri)
+    _make_user(db_uri, "bob@example.com")
+    SqlAlchemyPermissionStore(db_uri).grant("bob@example.com", session_id, LEVEL_EDIT)
     barrier = threading.Barrier(2)
     original = SqlAlchemyConversationStore.arm_loop
     created_ids: set[str] = set()
 
     def overlap(self: Any, *args: Any, **kwargs: Any) -> str | None:
-        created_ids.add(args[2])
+        created_ids.add(args[1])
         barrier.wait(10)
         return original(self, *args, **kwargs)
 
@@ -8749,9 +8676,9 @@ async def test_loops_armed_at_once_in_one_session_leave_one_running(
             auth_client.post(
                 f"/v1/sessions/{session_id}/timers",
                 json={"seconds": 300, "repeat": True, "note": note, "origin": "loop"},
-                headers=_headers(),
+                headers=_headers(user),
             )
-            for note in ("a", "b")
+            for note, user in (("a", "alice@example.com"), ("b", second_user))
         )
     )
     assert all(resp.status_code in (201, 409) for resp in responses)
@@ -8829,8 +8756,8 @@ async def test_uncertain_loop_activation_is_reported_and_can_be_stopped(
         assert response.status_code == 400, response.text
         assert "Activation refused" in response.text
         timer_id = SqlAlchemyConversationStore(db_uri).get_labels(
-            session_id, (loop_timer_label_key("alice@example.com"),)
-        )[loop_timer_label_key("alice@example.com")]
+            session_id, (LOOP_TIMER_LABEL_KEY,)
+        )[LOOP_TIMER_LABEL_KEY]
     else:
         assert response.status_code == 202, response.text
         assert response.json()["status"] == "unknown"

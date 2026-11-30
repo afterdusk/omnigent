@@ -34,8 +34,8 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store import (
+    LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
-    loop_timer_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
@@ -458,23 +458,22 @@ async def test_native_reports_follow_session_permissions(
             "data": {"target_conversation_id": uuid.uuid4().hex},
         }
         agent = await create_test_agent(auth_client, user="owner@example.com")
-        for user in ("owner@example.com", "editor@example.com"):
-            task_id = uuid.uuid4().hex
-            tasks.create(
-                task_id,
-                "Loop: check CI",
-                "check CI",
-                timer_rule(120, repeat=True),
-                user,
-                agent["id"],
-                "UTC",
-                session_mode="continue",
-                session_id=session_id,
-                first_run_at=120,
-                kind="timer",
-            )
-            conversations.arm_loop(session_id, user, task_id)
-            named[loop_timer_label_key(user)] = task_id
+        task_id = uuid.uuid4().hex
+        tasks.create(
+            task_id,
+            "Loop: check CI",
+            "check CI",
+            timer_rule(120, repeat=True),
+            "owner@example.com",
+            agent["id"],
+            "UTC",
+            session_mode="continue",
+            session_id=session_id,
+            first_run_at=120,
+            kind="timer",
+        )
+        conversations.arm_loop(session_id, task_id)
+        named[LOOP_TIMER_LABEL_KEY] = task_id
     response = await auth_client.post(
         f"/v1/sessions/{session_id}/events",
         json=[event] if batched else event,

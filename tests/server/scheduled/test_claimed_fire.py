@@ -54,8 +54,8 @@ from omnigent.server.session_journal import open_store as open_journal_store
 from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.server.workflows import open_store as open_workflow_store
 from omnigent.stores.conversation_store import (
+    LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
-    loop_timer_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -2523,10 +2523,10 @@ async def test_a_loop_the_session_no_longer_names_retires_instead_of_ticking(
     caplog.set_level(logging.INFO)
     claimed = _claim_timer(store, repeat=True, loop_prompt="check CI")
     labels = {
-        "another loop": {loop_timer_label_key(None): "st_other"},
+        "another loop": {LOOP_TIMER_LABEL_KEY: "st_other"},
         "no loop": {},
         "this loop, but superseded": {
-            loop_timer_label_key(None): claimed.task.id,
+            LOOP_TIMER_LABEL_KEY: claimed.task.id,
             LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1",
         },
     }[names]
@@ -2550,7 +2550,7 @@ async def test_the_loop_the_session_names_ticks_and_an_agents_timer_needs_no_lab
     loop = _claim_timer(store, repeat=True, loop_prompt="check CI")
     timer = _claim_timer(store, repeat=True)
     sessions = _ExistingConversationStore(
-        _timer_session(labels={loop_timer_label_key(None): loop.task.id})
+        _timer_session(labels={LOOP_TIMER_LABEL_KEY: loop.task.id})
     )
     dispatch = AsyncMock()
     executor = ClaimedRunExecutor(

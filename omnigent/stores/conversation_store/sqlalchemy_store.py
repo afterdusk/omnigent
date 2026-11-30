@@ -116,6 +116,7 @@ from omnigent.stores.conversation_store import (
     FORK_CARRY_HISTORY_LABEL_KEY,
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
+    LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_LABEL_PREFIX,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     MAX_PENDING_INPUTS,
@@ -144,7 +145,6 @@ from omnigent.stores.conversation_store import (
     SessionTodosUpdate,
     SpawnTreeUsage,
     family_pinned_label_key,
-    loop_timer_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
 )
@@ -4044,29 +4044,6 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._conv_session_immediate, "delete_label", write)
 
-    def list_labels(
-        self, conversation_id: str, *, prefix: str, limit: int, after: str | None = None
-    ) -> tuple[dict[str, str], str | None]:
-        if not prefix or limit < 1:
-            raise ValueError("A nonempty prefix and positive limit are required")
-        upper = prefix[:-1] + chr(ord(prefix[-1]) + 1)
-        with self._conv_session("list_conversation_labels") as session:
-            statement = select(SqlConversationLabel.key, SqlConversationLabel.value).where(
-                SqlConversationLabel.workspace_id == current_workspace_id(),
-                SqlConversationLabel.conversation_id == conversation_id,
-                SqlConversationLabel.key >= prefix,
-                SqlConversationLabel.key < upper,
-            )
-            if after is not None:
-                statement = statement.where(SqlConversationLabel.key > after)
-            rows = (
-                session.execute(statement.order_by(SqlConversationLabel.key).limit(limit + 1))
-                .tuples()
-                .all()
-            )
-        page = rows[:limit]
-        return dict(page), page[-1][0] if len(rows) > limit else None
-
     def get_labels(self, conversation_id: str, keys: tuple[str, ...]) -> dict[str, str]:
         """Select only the named label rows. See base class for contract."""
         if not keys:
@@ -4074,8 +4051,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         with self._conv_session("read_labels_by_key") as session:
             return _fetch_labels(session, conversation_id, keys=keys)
 
-    def arm_loop(self, conversation_id: str, user_id: str | None, timer_id: str) -> str | None:
-        key = loop_timer_label_key(user_id)
+    def arm_loop(self, conversation_id: str, timer_id: str) -> str | None:
+        key = LOOP_TIMER_LABEL_KEY
 
         def write(session: Session) -> str | None:
             self._lock_conversation(session, conversation_id)
