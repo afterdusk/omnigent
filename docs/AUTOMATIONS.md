@@ -123,17 +123,14 @@ An uncertain save restores the draft, sends no immediate prompt, and says the
 loop may be running; stop and re-arm after recovery. A refused first prompt
 attempts to cancel the newly created timer without restoring its predecessor.
 
-**Recurring prompt access.** Recurring prompts belong to their session. Session
-readers can inspect them with `GET /v1/sessions/<session_id>/timers?origin=loop`
-(`limit` 1–100, default 50; pass `next_cursor` as `after` until it is null).
-Pages can be empty when slots reference retired timers. Session
-editors can cancel any of them with
-`DELETE /v1/sessions/<session_id>/timers/<timer_id>?origin=loop`. Each creator
-retains one replaceable slot and attribution for their prompts. Deleting without
-an ID selects the caller's slot. Ordinary agent timers retain their existing
-permissions. Inspection and cancellation remain available when loop creation is
-disabled. Accepted session-move reports use existing permissions and attempt
-cleanup of every creator's loop in the source session.
+**Recurring prompt access.** Each session has one replaceable recurring prompt
+slot. Any session editor can create or replace it, or stop it with
+`DELETE /v1/sessions/<session_id>/timers?origin=loop`. A replacement runs as its
+creator. Cancellation by timer ID remains available for cleanup of a specific
+failed submission, without stopping a newer replacement. Ordinary agent timers
+retain their existing permissions. Cancellation remains available when loop
+creation is disabled. Accepted session-move reports use existing permissions and
+attempt cleanup of the source session's recurring prompt.
 
 **Loop tradeoffs.** `/loop` is a non-critical convenience feature. Extra complexity and ongoing overhead are not worth handling rare interruptions. Successfully armed loops survive restarts, with these limits:
 
@@ -144,7 +141,7 @@ cleanup of every creator's loop in the source session.
 | An in-flight prompt may arrive after stop or during a session move. | Coordinated cancellation with the scheduler and runner. |
 | Failed occurrences are not individually retried. | Retry queues and delivery deduplication. |
 | Clear/rewind completes even if loop cleanup fails; stop a surviving loop in the old session. | Persistent move phases, loop rollback, and cleanup failures blocking clear/rewind. |
-| Successful cleanup permanently disables recurring prompts on the source session, even if resumed. The successor starts with empty slots. | Move reversal tracking and automatic restoration of old schedules. |
+| Successful cleanup permanently disables recurring prompts on the source session, even if resumed. The successor starts with an empty slot. | Move reversal tracking and automatic restoration of old schedules. |
 | A native move notification can be lost after bounded retries or bridge restart. | A persistent notification outbox and replay worker. |
 
 Clear/rewind still attempts one best-effort cleanup write after successful placement, including in sessions without loops. Cleanup errors are logged and do not fail the command.

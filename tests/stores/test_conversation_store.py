@@ -412,8 +412,8 @@ def test_fork_drops_per_user_pin_and_mute_labels(
     suffix, so a prefix drop is required). Nor a user's running ``/loop``, whose
     timer stays with the source, nor the mark that the source was superseded."""
     from omnigent.stores.conversation_store import (
+        LOOP_TIMER_LABEL_KEY,
         LOOP_TIMER_SUPERSEDED_LABEL_KEY,
-        loop_timer_label_key,
         muted_label_key,
         pinned_label_key,
     )
@@ -425,7 +425,7 @@ def test_fork_drops_per_user_pin_and_mute_labels(
             pinned_label_key("alice"): "1721760000000",
             pinned_label_key("bob"): "1700000000000",
             muted_label_key("alice"): "1",
-            loop_timer_label_key("alice"): "st_loop",
+            LOOP_TIMER_LABEL_KEY: "st_loop",
             LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1",
             "kept": "yes",
         },
@@ -437,7 +437,7 @@ def test_fork_drops_per_user_pin_and_mute_labels(
     assert pinned_label_key("alice") not in fork.labels
     assert pinned_label_key("bob") not in fork.labels
     assert muted_label_key("alice") not in fork.labels
-    assert loop_timer_label_key("alice") not in fork.labels
+    assert LOOP_TIMER_LABEL_KEY not in fork.labels
     assert LOOP_TIMER_SUPERSEDED_LABEL_KEY not in fork.labels
 
 

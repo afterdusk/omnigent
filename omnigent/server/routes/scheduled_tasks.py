@@ -42,7 +42,6 @@ from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
-    LEVEL_READ,
     RESERVED_USER_LOCAL,
     AuthProvider,
 )
@@ -99,7 +98,6 @@ from omnigent.server.scheduled.schedule import (
     LOOP_TIMER_NAME,
     continued_sandbox_host_id,
     is_trigger_automation,
-    timer_interval,
     timer_origin,
     timer_rule,
 )
@@ -127,11 +125,10 @@ from omnigent.server.workflows import require_workflows
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
-    LOOP_TIMER_LABEL_PREFIX,
+    LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     LoopSessionSupersededError,
-    loop_timer_label_key,
 )
 from omnigent.stores.permission_store import MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE
 from omnigent.stores.project_store import ProjectStore
@@ -2528,7 +2525,6 @@ def create_scheduled_tasks_router(
         request: Request,
         session_id: str,
         *,
-        level: int = LEVEL_EDIT,
         label_keys: tuple[str, ...] | None = None,
     ) -> tuple[str | None, Conversation]:
         """Authorize timer access using the session's permissions.
@@ -2538,7 +2534,12 @@ def create_scheduled_tasks_router(
         """
         user_id = require_user(request, auth_provider)
         access = await require_access_and_level(
-            user_id, session_id, level, permission_store, conversation_store, label_keys=label_keys
+            user_id,
+            session_id,
+            LEVEL_EDIT,
+            permission_store,
+            conversation_store,
+            label_keys=label_keys,
         )
         conv = access.conversation or await asyncio.to_thread(
             conversation_store.get_conversation, session_id, label_keys=label_keys
@@ -2547,7 +2548,7 @@ def create_scheduled_tasks_router(
             raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
         return (None if user_id == RESERVED_USER_LOCAL else user_id), conv
 
-    # A session remembers each user's running /loop in a label holding its timer's id,
+    # A session remembers its running /loop in a label holding its timer's id,
     # changed by compare-and-swap, so clients arming or stopping at once, on any
     # replica, agree on which loop runs without listing timers.
     _LOOP_STOP_ATTEMPTS = 5
@@ -2569,54 +2570,6 @@ def create_scheduled_tasks_router(
         ):
             return None
         return task
-
-    @timers.get("/sessions/{session_id}/timers", include_in_schema=False)
-    async def list_session_loops(
-        request: Request,
-        session_id: str,
-        origin: str | None = None,
-        limit: int = Query(default=50, ge=1, le=100),
-        after: str | None = Query(default=None, max_length=256),
-    ) -> dict[str, Any]:
-        """Page the recurring prompts that session readers may inspect."""
-        if origin != "loop":
-            raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
-        _, conv = await _timer_session(
-            request, session_id, level=LEVEL_READ, label_keys=(LOOP_TIMER_SUPERSEDED_LABEL_KEY,)
-        )
-        if LOOP_TIMER_SUPERSEDED_LABEL_KEY in conv.labels:
-            return {"loops": [], "next_cursor": None}
-        labels, cursor = await asyncio.to_thread(
-            conversation_store.list_labels,
-            session_id,
-            prefix=LOOP_TIMER_LABEL_PREFIX,
-            limit=limit,
-            after=after,
-        )
-        if LOOP_TIMER_SUPERSEDED_LABEL_KEY in labels:
-            return {"loops": [], "next_cursor": None}
-        tasks = await asyncio.to_thread(store.get_many, list(labels.values()))
-        loops = []
-        for key, timer_id in labels.items():
-            task = tasks.get(timer_id)
-            if (
-                task is not None
-                and task.kind == "timer"
-                and task.state in ("active", "paused")
-                and task.session_id == session_id
-                and timer_origin(task.name) == "loop"
-                and key == loop_timer_label_key(task.user_id)
-            ):
-                loops.append(
-                    {
-                        "timer_id": task.id,
-                        "prompt": task.prompt,
-                        "interval_seconds": timer_interval(task.rrule),
-                        "created_by": task.user_id,
-                        "state": task.state,
-                    }
-                )
-        return {"loops": loops, "next_cursor": cursor}
 
     # Called by the runner's timer tools, so hidden from the public API reference.
     @timers.post(
@@ -2643,7 +2596,7 @@ def create_scheduled_tasks_router(
             like the tool's arguments, e.g. ``{"seconds": 120, "repeat": true}``, plus an
             optional ``origin``: ``"loop"`` marks the web composer's ``/loop`` timer, whose
             ``note`` (required) is the prompt each firing sends visibly and which replaces
-            the caller's running loop in this session (``docs/AUTOMATIONS.md``). A loop
+            the running loop in this session (``docs/AUTOMATIONS.md``). A loop
             must repeat, at most every ``LOOP_MAX_INTERVAL_SECONDS``; any other origin
             is refused.
         :returns: ``durable`` true, ``timer_id``, ``status`` ``"scheduled"``, the UTC
@@ -2765,14 +2718,14 @@ def create_scheduled_tasks_router(
             # Keep cleanup in the worker: cancelling the await cannot undo a committed arm.
             def record() -> str | None:
                 try:
-                    return conversation_store.arm_loop(conv.id, user_id, task.id)
+                    return conversation_store.arm_loop(conv.id, task.id)
                 except LoopSessionSupersededError as exc:
                     store.delete(task.id)
                     raise OmnigentError(_LOOP_SUPERSEDED, code=ErrorCode.INVALID_INPUT) from exc
                 except Exception:
                     # A lost commit acknowledgement leaves the outcome unknown. Only delete
                     # an unreferenced task. If the read fails too, leave the candidate paused.
-                    key = loop_timer_label_key(user_id)
+                    key = LOOP_TIMER_LABEL_KEY
                     if conversation_store.get_labels(conv.id, (key,)).get(key) == task.id:
                         return None
                     store.delete(task.id)
@@ -2826,10 +2779,10 @@ def create_scheduled_tasks_router(
     async def cancel_session_loop(
         request: Request, session_id: str, origin: str | None = None
     ) -> dict[str, Any]:
-        """Stop the caller's ``/loop`` in this session, if one runs.
+        """Stop this session's ``/loop``, if one runs.
 
-        Only ``origin=loop`` is accepted: the loop is the timer the session remembers
-        for the caller, so the agent's own timers are never touched. Repeating is safe.
+        Only ``origin=loop`` is accepted, so ordinary agent timers are untouched.
+        Any session editor can stop the loop. Repeating is safe.
 
         :returns: ``{"timer_id": "...", "status": "cancelled"}``. With a ``None``
             ``timer_id``: ``status`` ``"none"`` when the session remembered no loop,
@@ -2840,8 +2793,8 @@ def create_scheduled_tasks_router(
         """
         if origin != "loop":
             raise OmnigentError("origin must be 'loop'", code=ErrorCode.INVALID_INPUT)
-        user_id, conv = await _timer_session(request, session_id, label_keys=())
-        label = loop_timer_label_key(user_id)
+        _, conv = await _timer_session(request, session_id, label_keys=())
+        label = LOOP_TIMER_LABEL_KEY
         # Clear the label only while it still names the loop read, then cancel that loop;
         # an arm that moved the label meanwhile keeps its loop and the stop looks again.
         for _ in range(_LOOP_STOP_ATTEMPTS):
@@ -2910,7 +2863,7 @@ def create_scheduled_tasks_router(
                 await asyncio.to_thread(
                     conversation_store.replace_label_if,
                     conv.id,
-                    loop_timer_label_key(task.user_id),
+                    LOOP_TIMER_LABEL_KEY,
                     expected=task.id,
                     value=None,
                 )

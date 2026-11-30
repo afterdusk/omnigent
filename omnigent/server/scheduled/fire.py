@@ -183,13 +183,13 @@ from omnigent.server.session_mcp_selection import (
 from omnigent.server.workflows import workflows_enabled
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
-    loop_timer_label_key,
 )
 from omnigent.util.session_lifecycle import is_session_closed
 
@@ -3351,7 +3351,7 @@ async def _fire_timer(
 
     A session that was deleted, archived or closed, or that the timer's owner can no
     longer send to, stops the timer instead: it is never woken or recreated. So does a
-    ``/loop`` timer the session no longer names as its user's running loop, or whose
+    ``/loop`` timer the session no longer names as its running loop, or whose
     session another has superseded: nothing else can reach it, so it retires. A session
     that moved to another host gets the firing back unsent, for the replica that owns
     that host to claim at its next poll. The session's input policies check the wake as
@@ -3371,9 +3371,9 @@ async def _fire_timer(
     assert conv is not None
     if timer_origin(task.name) == "loop" and (
         LOOP_TIMER_SUPERSEDED_LABEL_KEY in conv.labels
-        or conv.labels.get(loop_timer_label_key(task.user_id)) != task.id
+        or conv.labels.get(LOOP_TIMER_LABEL_KEY) != task.id
     ):
-        # The session's labels, not the timer rows, say which loop runs for its user,
+        # The session's labels, not the timer rows, say which loop runs,
         # and none runs in a session another one has superseded.
         _logger.info("scheduled fire: loop %s stopped: the session no longer runs it", task.id)
         await recorder.finish(

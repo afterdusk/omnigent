@@ -367,7 +367,7 @@ class ServerInfoResponse(BaseModel):
     # ``POST /v1/sessions/{id}/timers`` saves sys_timer_set timers as scheduled tasks,
     # which needs the database scheduler; absent on older servers.
     session_timers: bool = False
-    # A ``/loop`` timer replaces the caller's running loop in its session and
+    # A ``/loop`` timer replaces the running loop in its session and
     # ``DELETE /v1/sessions/{id}/timers?origin=loop`` stops it; absent on older servers.
     session_loops: bool = False
     session_loop_creation: bool = False

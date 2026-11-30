@@ -35,7 +35,7 @@ export interface MessageItem extends BaseItem {
   /** Explicit user action, possibly server-expanded skill instructions.
    * Independent of is_meta; client-settable by convention, not a trust signal. */
   user_authored?: boolean;
-  /** What sent a user message no human typed, e.g. `"loop"` for a /loop run. Display-only. */
+  /** Message source, e.g. `"loop"`; used for display and pending-input reconciliation. */
   origin?: string;
   /** Hidden durable context such as injected skill instructions. */
   is_meta?: boolean;
