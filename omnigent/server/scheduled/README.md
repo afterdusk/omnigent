@@ -467,7 +467,7 @@ labels. A candidate stays paused until the session names it, then becomes active
 See [loop tradeoffs](../../../docs/AUTOMATIONS.md) for the
 accepted interruption cases and the recovery machinery they avoid. Successful
 cleanup permanently disables loops on the source session, including after resume;
-the successor starts with empty slots.
+the successor starts with an empty slot.
 
 After placement succeeds, clear/rewind attempts one superseded-label write before
 redirecting. It logs and ignores cleanup errors, including in sessions without
@@ -487,7 +487,7 @@ whether new loops are enabled. Cancellation remains available when creation is o
   `origin: "loop"`, through the continued-session dispatch, in the session's
   current permission mode. A session that was deleted, archived or closed, or that
   the owner can no longer send to, stops the timer (`timer_session_unavailable`). A
-  `/loop` timer fires only while the session's per-user loop label still names it;
+  `/loop` timer fires only while the session's shared loop label still names it;
   one the label no longer names, left behind when replacing or stopping it failed
   partway, retires itself instead (`loop_superseded`). So does every loop in a
   session whose successful `/clear` or `/rewind` recorded the best-effort cleanup
