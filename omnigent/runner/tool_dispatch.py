@@ -5430,6 +5430,7 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "reasoning_effort",
     "permission_mode",
     "max_cost_usd",
+    "max_retries",
     "mcp_services",
     "session_mode",
     "session_id",
@@ -5452,6 +5453,7 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "permission_mode",
     "mcp_services",
     "max_cost_usd",
+    "max_retries",
     "session_mode",
     "session_id",
     "workspace",
@@ -5485,6 +5487,12 @@ _SCHEDULED_TASK_GATED_FIELDS = (
         "does not support workflow_id; to run a saved workflow, retry with the prompt "
         "exactly '/workflow Run the saved workflow \"<name>\" (ID <id>).', optionally "
         "followed by a blank line and this run's details",
+    ),
+    (
+        ("max_retries",),
+        "scheduled_task_retries",
+        "does not support max_retries; omit it: a new task then runs without automatic "
+        "retries, and an update keeps the number the task has",
     ),
 )
 

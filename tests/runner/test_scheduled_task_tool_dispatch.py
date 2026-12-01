@@ -501,6 +501,44 @@ async def test_a_create_sends_either_a_prompt_or_a_saved_workflow() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("supported", [True, False])
+@pytest.mark.parametrize(
+    ("tool_name", "target", "verb"),
+    [
+        (
+            "sys_scheduled_task_create",
+            {"name": "n", "rrule": "FREQ=DAILY", "agent_id": "ag_1"},
+            "POST",
+        ),
+        ("sys_scheduled_task_update", {"scheduled_task_id": _TASK_ID}, "PATCH"),
+    ],
+    ids=["create", "update"],
+)
+async def test_max_retries_reaches_only_a_server_that_supports_it(
+    tool_name: str, target: dict[str, str], verb: str, supported: bool
+) -> None:
+    """A server without retries would reject the field with a bare 422."""
+    client = _RecordingClient(
+        _Resp(body={"id": "t1"}), info=_Resp(body={"scheduled_task_retries": supported})
+    )
+    out = await _execute_scheduled_task_tool(
+        tool_name,
+        json.dumps({**_REVIEW_FIELDS, **target, "max_retries": 2}),
+        server_client=client,
+    )
+    if not supported:
+        assert [url for _, url, _ in client.calls] == ["/v1/info"]
+        error = json.loads(out)["error"]
+        assert "does not support max_retries" in error
+        # Leaving the field out of an update doesn't clear retries the task already has.
+        assert "an update keeps the number the task has" in error
+        return
+    sent_verb, _url, body = client.calls[-1]
+    assert sent_verb == verb
+    assert body["max_retries"] == 2
+
+
+@pytest.mark.asyncio
 async def test_list_gets() -> None:
     client = _RecordingClient(_Resp(body={"scheduled_tasks": []}))
     out = await _execute_scheduled_task_tool("sys_scheduled_task_list", "", server_client=client)
