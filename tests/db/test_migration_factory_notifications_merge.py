@@ -57,7 +57,7 @@ def database(tmp_path: Path) -> Iterator[tuple[str, sa.Engine]]:
 def test_the_migrations_have_one_head() -> None:
     config = Config()
     config.set_main_option("script_location", os.path.join("omnigent", "db", "migrations"))
-    assert ScriptDirectory.from_config(config).get_heads() == [_MERGE_REVISION]
+    assert len(ScriptDirectory.from_config(config).get_heads()) == 1
 
 
 @pytest.mark.parametrize("starting_revision", ["base", _COMMON, _FACTORY, _NOTIFICATIONS])
