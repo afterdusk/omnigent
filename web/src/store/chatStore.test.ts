@@ -671,7 +671,7 @@ function seedPendingElicitations(id: string, events: Record<string, unknown>[]):
 
 function seedPendingInputs(
   id: string,
-  inputs: { pending_id: string; content: unknown[]; created_by?: string }[],
+  inputs: { pending_id: string; content: unknown[]; created_by?: string; origin?: string }[],
 ): void {
   sessionPendingInputs.set(id, inputs);
 }
@@ -1803,6 +1803,11 @@ describe("chatStore — switchTo", () => {
     seedSession("conv_native", []);
     seedPendingInputs("conv_native", [
       { pending_id: "pending_srv1", content: [{ type: "input_text", text: "queued msg" }] },
+      {
+        pending_id: "pending_loop",
+        content: [{ type: "input_text", text: "check CI" }],
+        origin: "loop",
+      },
     ]);
 
     await useChatStore.getState().switchTo("conv_native");
@@ -1816,6 +1821,12 @@ describe("chatStore — switchTo", () => {
         tempId: "pending_srv1",
         content: [{ type: "input_text", text: "queued msg" }],
         replayed: true,
+      },
+      {
+        tempId: "pending_loop",
+        content: [{ type: "input_text", text: "check CI" }],
+        replayed: true,
+        origin: "loop",
       },
     ]);
   });
@@ -20482,21 +20493,14 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       setSessionHost(id, null);
     });
 
-    it.each<[string, PendingUserMessage[]]>([
-      ["that had no bubble here", []],
-      [
-        "this tab replayed as pending",
-        [
-          {
-            tempId: "pending_loop",
-            replayed: true,
-            content: [{ type: "input_text", text: "check\r\nCI" }],
-          },
-        ],
-      ],
+    it.each([
+      { replayedLoop: false, humanCommitted: false, replayedHuman: true },
+      { replayedLoop: true, humanCommitted: false, replayedHuman: true },
+      { replayedLoop: true, humanCommitted: true, replayedHuman: false },
+      { replayedLoop: true, humanCommitted: true, replayedHuman: true },
     ])(
-      "a /loop run %s, committed in the gap, acks no message the user typed",
-      async (_, queued) => {
+      "reconciles a /loop gap (replayed loop: $replayedLoop, human committed: $humanCommitted, replayed human: $replayedHuman)",
+      async ({ replayedLoop, humanCommitted, replayedHuman }) => {
         workspaceMode();
         const id = "conv_rekey_loop";
         const before = userMessage("loop_pre", "before the gap");
@@ -20504,11 +20508,23 @@ describe("chatStore — startStreamPump reconnect loop", () => {
         const extras = new Map<string, Record<string, unknown>>([[id, { host_id: null }]]);
         routeKeyedStreamOpens({ snapshotExtras: extras });
         const controller = new AbortController();
-        const waiting = {
-          tempId: "pending_waiting",
-          replayed: true,
-          content: [{ type: "input_text" as const, text: "check\r\nCI" }],
-        };
+        const queued = replayedLoop
+          ? [
+              {
+                tempId: "pending_loop",
+                replayed: true,
+                origin: "loop",
+                content: [{ type: "input_text" as const, text: "check\r\nCI" }],
+              },
+            ]
+          : [];
+        const waiting = replayedHuman
+          ? {
+              tempId: "pending_waiting",
+              replayed: true,
+              content: [{ type: "input_text" as const, text: "check\r\nCI" }],
+            }
+          : postedBubble("pending_waiting", "check\r\nCI");
         const mine = postedBubble("pend_mine", "still on its way");
         useChatStore.setState({
           conversationId: id,
@@ -20522,18 +20538,27 @@ describe("chatStore — startStreamPump reconnect loop", () => {
 
         // The run was delivered while this stream sat on the wrong replica.
         const run = { ...userMessage("loop_gap", "[attachment]\ncheck\nCI"), origin: "loop" };
-        seedSessionItems(id, [before, run]);
+        const committed = humanCommitted
+          ? [userMessage("human_gap", "[attachment]\ncheck\nCI")]
+          : [];
+        seedSessionItems(id, [before, run, ...committed]);
         extras.set(id, {
           host_id: "host_b",
-          pending_inputs: [{ pending_id: "pending_waiting", content: waiting.content }],
+          pending_inputs: humanCommitted
+            ? []
+            : [{ pending_id: "pending_waiting", content: waiting.content }],
         });
         setSessionHost(id, "host_b");
         await drainAsync(50);
 
-        // The run settles its own replayed entry, if this tab had one, and nothing else.
+        // Each delivered input settles once; a later local send stays pending.
         const state = useChatStore.getState();
-        expect(state.pendingUserMessages).toEqual([waiting, mine]);
-        expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([before.id, run.id]);
+        expect(state.pendingUserMessages).toEqual(humanCommitted ? [mine] : [waiting, mine]);
+        expect(state.blocks.map((b) => b.ctx.itemId)).toEqual([
+          before.id,
+          run.id,
+          ...committed.map((item) => item.id),
+        ]);
 
         await teardown(controller, loop);
         setSessionHost(id, null);
