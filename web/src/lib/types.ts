@@ -72,6 +72,7 @@ export interface PendingInput {
   content: MessageContentBlock[];
   /** Authenticated identity of the posting actor, e.g. ``"alice@example.com"``. Absent when unknown. */
   createdBy?: string;
+  origin?: string;
 }
 
 /** Token usage statistics for a completed response. */
