@@ -3082,6 +3082,7 @@ function ComposerImpl(
     showLoop && (loopCreationEnabled || parseLoopCommand(args).kind === "stop");
   // The /loop handler settles after the user may have switched sessions or typed again.
   const composerSessionIdRef = useRef(composerSessionId);
+  const loopCommandsRef = useRef(new Map<string, symbol>());
   // A /loop failure may land after the chat surface unmounted (the terminal view).
   const composerMountedRef = useRef(true);
   useEffect(() => {
@@ -3684,72 +3685,86 @@ function ComposerImpl(
         setCommandError(null);
         const loopSessionId = composerSessionId;
         const typed = `${cmd} ${arg}`;
-        // Hints land only in the session the command was typed in.
+        const commandToken = Symbol();
+        loopCommandsRef.current.set(loopSessionId, commandToken);
+        const isCurrentCommand = () => loopCommandsRef.current.get(loopSessionId) === commandToken;
+        // Late replies must not overwrite a newer loop command's result.
         const report = (hint: string) => {
-          if (composerSessionIdRef.current === loopSessionId) setCommandError(hint);
+          if (isCurrentCommand() && composerSessionIdRef.current === loopSessionId)
+            setCommandError(hint);
         };
         void runSessionTimerMutation(loopSessionId, async () => {
           if (command.kind === "stop") {
             const stopped = await stopSessionLoop(loopSessionId);
             report(stopped === null ? "No loop is running in this session." : "Loop stopped.");
-            return;
+            return null;
           }
           // The server shares one slot across tabs and editors.
           report("Saving loop; waiting for the server to confirm…");
-          const timer = await setSessionTimer(loopSessionId, {
+          return setSessionTimer(loopSessionId, {
             seconds: command.seconds,
             repeat: true,
             note: command.prompt,
             origin: LOOP_TIMER_ORIGIN,
           });
-          appendEntry(typed);
-          try {
-            // Like Claude Code's /loop, run the prompt now rather than waiting for the
-            // first tick: the same tagged message every tick sends.
-            await sendLoopPrompt(loopSessionId, command.prompt);
-          } catch (err: unknown) {
-            // Every tick would meet the same refusal, so arm nothing. The server has
-            // already stopped the loop this one replaced, so say so.
-            const reason = (err instanceof Error ? err.message : "The first run failed").replace(
-              /\.$/,
-              "",
-            );
-            const replacedNote =
-              timer.replacedTimerId !== null ? " The loop it replaced is already stopped." : "";
-            let outcome = "The loop was not armed.";
+        })
+          .then(async (timer) => {
+            if (timer === null || command.kind !== "start") return;
+            // Prompt delivery must not hold up a later stop or replacement.
+            appendEntry(typed);
             try {
-              await cancelSessionTimer(loopSessionId, timer.timerId);
-            } catch {
-              outcome = "The loop could not be cancelled and may still be running; try /loop stop.";
+              // Like Claude Code's /loop, run the prompt now rather than waiting for the
+              // first tick: the same tagged message every tick sends.
+              await sendLoopPrompt(loopSessionId, command.prompt);
+            } catch (err: unknown) {
+              // Every tick would meet the same refusal, so arm nothing. The server has
+              // already stopped the loop this one replaced, so say so.
+              const reason = (err instanceof Error ? err.message : "The first run failed").replace(
+                /\.$/,
+                "",
+              );
+              const replacedNote =
+                timer.replacedTimerId !== null ? " The loop it replaced is already stopped." : "";
+              let outcome = "The loop was not armed.";
+              try {
+                await cancelSessionTimer(loopSessionId, timer.timerId);
+              } catch {
+                outcome =
+                  "The loop could not be cancelled and may still be running; try /loop stop.";
+              }
+              throw new Error(`${reason}. ${outcome}${replacedNote}`, { cause: err });
             }
-            throw new Error(`${reason}. ${outcome}${replacedNote}`, { cause: err });
-          }
-          const every = formatLoopInterval(timer.intervalSeconds ?? command.seconds);
-          const nextRun = new Date(timer.fireAt);
-          const nextRunLabel = Number.isNaN(nextRun.getTime())
-            ? ""
-            : `, next run at ${nextRun.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
-          const replaced = timer.replacedTimerId !== null ? ", replacing the previous loop" : "";
-          const asText = looksLikeCommand(command.prompt)
-            ? " The prompt looks like a command; the loop sends it as a message, so it may not run as one."
-            : "";
-          report(
-            `Loop armed: every ${every}${nextRunLabel}${replaced}. Running the prompt now; ` +
-              `it repeats until /loop stop and survives runner restarts.${asText}`,
-          );
-        }).catch((err: unknown) => {
-          // Give the command back to fix: into the composer while it still shows this
-          // session, else into the session's saved draft, unless something newer is there.
-          if (composerMountedRef.current && composerSessionIdRef.current === loopSessionId) {
-            if (draftRef.current === "") setValue(typed);
-          } else {
-            const saved = getSessionDraft(loopSessionId);
-            if (!saved?.text && !saved?.files.length) {
-              setSessionDraft(loopSessionId, { text: typed, files: [] });
+            const every = formatLoopInterval(timer.intervalSeconds ?? command.seconds);
+            const nextRun = new Date(timer.fireAt);
+            const nextRunLabel = Number.isNaN(nextRun.getTime())
+              ? ""
+              : `, next run at ${nextRun.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`;
+            const replaced = timer.replacedTimerId !== null ? ", replacing the previous loop" : "";
+            const asText = looksLikeCommand(command.prompt)
+              ? " The prompt looks like a command; the loop sends it as a message, so it may not run as one."
+              : "";
+            report(
+              `Loop armed: every ${every}${nextRunLabel}${replaced}. Running the prompt now; ` +
+                `it repeats until /loop stop and survives runner restarts.${asText}`,
+            );
+          })
+          .catch((err: unknown) => {
+            if (!isCurrentCommand()) return;
+            // Give the command back to fix: into the composer while it still shows this
+            // session, else into the session's saved draft, unless something newer is there.
+            if (composerMountedRef.current && composerSessionIdRef.current === loopSessionId) {
+              if (draftRef.current === "") setValue(typed);
+            } else {
+              const saved = getSessionDraft(loopSessionId);
+              if (!saved?.text && !saved?.files.length) {
+                setSessionDraft(loopSessionId, { text: typed, files: [] });
+              }
             }
-          }
-          report(err instanceof Error ? err.message : "Loop failed");
-        });
+            report(err instanceof Error ? err.message : "Loop failed");
+          })
+          .finally(() => {
+            if (isCurrentCommand()) loopCommandsRef.current.delete(loopSessionId);
+          });
         return true;
       }
       case "/context": {

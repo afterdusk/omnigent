@@ -1846,27 +1846,68 @@ describe("Composer slash-command menu", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it("overlapping /loop commands run one at a time, so a stop waits for the arm", async () => {
-    const { stopLoop, setTimer, sendPrompt } = renderLoopComposer(
-      "claude-sdk",
-      savesTimers,
-      "st_loop",
-    );
-    const arming = deferred<typeof savedLoop>();
-    setTimer.mockImplementationOnce(() => arming.promise);
+  it.each(["delivered", "refused"] as const)(
+    "/loop stop waits for the save, not the first prompt (%s)",
+    async (outcome) => {
+      const { stopLoop, setTimer, sendPrompt, cancelTimer } = renderLoopComposer(
+        "claude-sdk",
+        savesTimers,
+        "st_loop",
+      );
+      const arming = deferred<typeof savedLoop>();
+      const firstPrompt = deferred<void>();
+      onTestFinished(() => act(async () => firstPrompt.resolve()));
+      setTimer.mockImplementationOnce(() => arming.promise);
+      sendPrompt.mockImplementationOnce(() => firstPrompt.promise);
+      submitLoop("/loop 5m check CI");
+      submitLoop("/loop stop");
+      // The stop has not started while the arm is still saving.
+      await Promise.resolve();
+      expect(setTimer).toHaveBeenCalledOnce();
+      expect(stopLoop).not.toHaveBeenCalled();
+      arming.resolve(savedLoop);
+      await waitFor(() =>
+        expect(sendPrompt).toHaveBeenCalledExactlyOnceWith("conv_test", "check CI"),
+      );
+      // Delivery is still pending, but the saved timer can already be stopped.
+      await waitFor(() => expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test"));
+      expect(await screen.findByText("Loop stopped.")).toBeVisible();
+      await act(async () => {
+        if (outcome === "delivered") firstPrompt.resolve();
+        else firstPrompt.reject(new Error("The first prompt was refused"));
+      });
+      expect(screen.getByText("Loop stopped.")).toBeVisible();
+      expect(textarea()).toHaveValue("");
+      if (outcome === "refused") {
+        expect(cancelTimer).toHaveBeenCalledExactlyOnceWith("conv_test", "st_loop");
+      } else {
+        expect(cancelTimer).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("a late first-prompt refusal cleans up only its timer and preserves the replacement result", async () => {
+    const { setTimer, sendPrompt, cancelTimer } = renderLoopComposer("claude-sdk", savesTimers);
+    const firstPrompt = deferred<void>();
+    onTestFinished(() => act(async () => firstPrompt.resolve()));
+    sendPrompt.mockImplementationOnce(() => firstPrompt.promise);
     submitLoop("/loop 5m check CI");
-    submitLoop("/loop stop");
-    // The stop has not started while the arm is still saving.
-    await Promise.resolve();
-    expect(setTimer).toHaveBeenCalledOnce();
-    expect(stopLoop).not.toHaveBeenCalled();
-    arming.resolve(savedLoop);
-    await waitFor(() =>
-      expect(sendPrompt).toHaveBeenCalledExactlyOnceWith("conv_test", "check CI"),
-    );
-    // Only then does the stop run, and it finds the loop just armed.
-    await waitFor(() => expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test"));
-    expect(await screen.findByText("Loop stopped.")).toBeVisible();
+    await waitFor(() => expect(sendPrompt).toHaveBeenCalledOnce());
+
+    setTimer.mockResolvedValueOnce({
+      ...savedLoop,
+      timerId: "st_new",
+      intervalSeconds: 120,
+      replacedTimerId: "st_loop",
+    });
+    submitLoop("/loop 2m check deploy");
+    expect(await screen.findByText(/^Loop armed: every 2m/)).toBeVisible();
+    expect(sendPrompt).toHaveBeenLastCalledWith("conv_test", "check deploy");
+
+    await act(async () => firstPrompt.reject(new Error("The first prompt was refused")));
+    expect(cancelTimer).toHaveBeenCalledExactlyOnceWith("conv_test", "st_loop");
+    expect(screen.getByText(/^Loop armed: every 2m/)).toBeVisible();
+    expect(textarea()).toHaveValue("");
   });
 
   it("shows a /loop command's problem under the composer and arms nothing", async () => {
