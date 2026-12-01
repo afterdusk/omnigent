@@ -15,8 +15,10 @@ import {
   useQueryClient,
   type InfiniteData,
   type QueryClient,
+  type QueryFilters,
 } from "@tanstack/react-query";
 import { useEffect, useRef } from "react";
+import { useNowSelector } from "@/hooks/useNow";
 import { invalidateSessionGrants } from "@/hooks/usePermissions";
 import { LIST_ROW_QUERY_ROOTS } from "@/lib/sessionListCache";
 import {
@@ -24,7 +26,10 @@ import {
   createScheduledTask,
   deleteScheduledTask,
   getScheduledTask,
+  getScheduledTaskRunStats,
+  isRunStatsUnsupported,
   listScheduledTaskRunPullRequests,
+  ScheduledTaskApiError,
   listScheduledTaskRuns,
   listScheduledTaskRunSteps,
   listScheduledTasks,
@@ -37,9 +42,11 @@ import {
   type ScheduledTaskRun,
   type ScheduledTaskRunPullRequests,
   type ScheduledTaskRunPullRequestsPage,
+  type ScheduledTaskRunStats,
   type ScheduledTaskRunSteps,
   type UpdateScheduledTaskInput,
 } from "@/lib/scheduledTasksApi";
+import { dateInTimezone, localTimezone } from "@/lib/timezones";
 
 /** Query key for the caller's scheduled-tasks list. */
 export const SCHEDULED_TASKS_KEY = ["scheduled-tasks"] as const;
@@ -211,6 +218,86 @@ export function useScheduledTaskRuns(id: string, enabled = true, awaitingRun = f
         ? RUNS_REFETCH_INTERVAL_MS
         : RUNS_IDLE_REFETCH_INTERVAL_MS,
   });
+}
+
+/** Whether to ask for run counts again: only a server error or a lost connection may end differently. */
+export function retryRunStats(failureCount: number, error: unknown): boolean {
+  const answered =
+    error instanceof ScheduledTaskApiError && (error.status < 500 || error.status === 501);
+  return failureCount < 3 && !answered;
+}
+
+/**
+ * One task's runs per day and outcome over the last `days` days, in the viewer's
+ * timezone. The counts are asked for again when the page is opened, when a listed
+ * run changes (once they have loaded, if they were still loading), and on each tick
+ * of the shared clock while they end before the viewer's current day and no request
+ * is on its way. The last ones that loaded stay while another range loads.
+ *
+ * @param runs - The task's runs from `useScheduledTaskRuns`; `undefined` until they load.
+ * @param enabled - Whether to fetch: the server enables the run history chart.
+ */
+export function useScheduledTaskRunStats(
+  id: string,
+  days: number,
+  runs: readonly ScheduledTaskRun[] | undefined,
+  enabled: boolean,
+) {
+  const timezone = localTimezone();
+  const queryClient = useQueryClient();
+  const stats = useQuery<ScheduledTaskRunStats>({
+    queryKey: ["scheduled-task-run-stats", id, days, timezone],
+    queryFn: () => getScheduledTaskRunStats(id, { days, timezone }),
+    enabled,
+    staleTime: 30_000,
+    // Counts left in the cache may predate a run that changed as the page was closed.
+    refetchOnMount: "always",
+    placeholderData: keepPreviousData,
+    retry: retryRunStats,
+  });
+  const activity = runs?.map((run) => `${run.id}:${run.status}`).join(",");
+  const seen = useRef({ id, activity, changedWhileLoading: false });
+  // The server ends the range on its own current day. While that is before the viewer's
+  // day, this is the shared clock's time, so each tick asks again unless a request is out.
+  const today = useNowSelector((now) => dateInTimezone(now, timezone), { enabled });
+  const lastDay = stats.isPlaceholderData ? undefined : stats.data?.days.at(-1)?.date;
+  const behind = lastDay !== undefined && lastDay < today;
+  const behindAt = useNowSelector((now) => (behind ? now.getTime() : 0), {
+    enabled: enabled && behind,
+  });
+  // Until this range's own counts arrive; another range's may stand in for them meanwhile.
+  const loading = stats.isPending || stats.isPlaceholderData;
+  useEffect(() => {
+    const before = seen.current;
+    const sameTask = before.id === id;
+    // Not tracked while disabled, so the run that turns the chart on isn't taken for a change.
+    seen.current = {
+      id,
+      activity: enabled ? activity : undefined,
+      changedWhileLoading: sameTask && before.changedWhileLoading,
+    };
+    if (!enabled) return;
+    // The first load of the run list is no change; the counts were just fetched too.
+    const runsChanged = sameTask && before.activity !== undefined && before.activity !== activity;
+    if (loading) {
+      // The answer on its way may predate the change, or be that the server has no counts.
+      if (runsChanged) seen.current.changedWhileLoading = true;
+      return;
+    }
+    const outdated: QueryFilters = {
+      queryKey: ["scheduled-task-run-stats", id],
+      // A server that doesn't count runs is asked when the page opens, not on every change.
+      predicate: (query) => !isRunStatsUnsupported(query.state.error),
+    };
+    if (runsChanged || seen.current.changedWhileLoading) {
+      seen.current.changedWhileLoading = false;
+      void queryClient.invalidateQueries(outdated);
+    } else if (behindAt > 0) {
+      // A request already on its way is left to answer.
+      void queryClient.invalidateQueries(outdated, { cancelRefetch: false });
+    }
+  }, [activity, behindAt, loading, enabled, id, queryClient]);
+  return stats;
 }
 
 /** How many runs one request for their plans covers. */
