@@ -679,6 +679,7 @@ export function removeLocalConversation(tempConvId: string): boolean {
  */
 export interface PendingUserMessage {
   tempId: string;
+  origin?: string;
   /** Client submission identity, available before the POST response. */
   stableId?: string;
   content: MessageContentBlock[];
@@ -5943,6 +5944,7 @@ async function bindStream(
         content: p.content,
         replayed: true,
         ...(p.createdBy !== undefined ? { author: p.createdBy } : {}),
+        ...(p.origin !== undefined ? { origin: p.origin } : {}),
       });
       let candidatePending: PendingUserMessage[];
       if (!hydratePending) {
@@ -7121,7 +7123,10 @@ async function reconcileOnReconnect(
     for (const block of unseen) {
       if (block.type !== "user_message" || isSystemUserContent(block.content)) continue;
       if (block.origin === undefined) {
-        pending = pending.slice(1);
+        const humanIndex = pending.findIndex((p) => p.origin === undefined);
+        if (humanIndex !== -1) {
+          pending = pending.filter((_, index) => index !== humanIndex);
+        }
       }
     }
     // Native transcripts can rewrite text or prepend attachment markers. Only
