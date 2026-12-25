@@ -755,14 +755,16 @@ _EVENT_COLUMNS = (
 )
 
 
-def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | None:
-    """Lock a document's row; its payload (``{}`` when damaged), or ``None`` when missing.
+def _locked_payload(
+    session: Session, pk: tuple[Any, ...], *, lock: bool = True
+) -> dict[str, Any] | None:
+    """Lock a document's row, unless *lock* is false; its payload (``{}`` when damaged),
+    or ``None`` when missing.
 
     :raises EnvelopeCipherUnavailableError: When the payload can't be opened now.
     """
-    row = session.execute(
-        select(_RAW_DOC_PAYLOAD, SqlBetaFactoryDoc.kind).where(*pk).with_for_update()
-    ).first()
+    query = select(_RAW_DOC_PAYLOAD, SqlBetaFactoryDoc.kind).where(*pk)
+    row = session.execute(query.with_for_update() if lock else query).first()
     return None if row is None else _readable(row[0], max_decoded_bytes=DECODED_LIMITS.get(row[1]))
 
 
@@ -802,23 +804,19 @@ def _compare_locked(
     return current
 
 
-def _unlocked_payload(
-    session: Session, workspace: int, pk: tuple[Any, ...], spec: DocKind
-) -> dict[str, Any] | None:
-    """A document's payload read without a row lock, ``None`` when missing or damaged."""
-    stored = session.scalar(select(_RAW_DOC_PAYLOAD).where(*pk))
-    if stored is None:
-        return None
-    return _open_page(workspace, [stored], max_decoded_bytes=spec.max_decoded_bytes)[0]
+def _read_record(read: Callable[[Any], _T], payload: Any, message: str) -> _T:
+    """*payload* read by *read*, or :class:`BetaStoreError` with *message* if it can't be."""
+    try:
+        return read(payload)
+    except (KeyError, TypeError, ValueError):
+        raise BetaStoreError(message) from None
 
 
 def _delivery_backlog(payload: dict[str, Any] | None, *, repair: bool = False) -> DeliveryBacklog:
     if payload is None:
         return DeliveryBacklog()
-    try:
-        return DeliveryBacklog.from_payload(payload, repair=repair)
-    except (KeyError, TypeError, ValueError):
-        raise BetaStoreError("Unreadable delivery backlog") from None
+    read = partial(DeliveryBacklog.from_payload, repair=repair)
+    return _read_record(read, payload, "Unreadable delivery backlog")
 
 
 def _locked_delivery_backlog(
@@ -831,28 +829,22 @@ def _locked_delivery_backlog(
 def _watcher_checkpoint(payload: dict[str, Any] | None) -> WatcherCheckpoint:
     if payload is None:
         return WatcherCheckpoint()
-    try:
-        return WatcherCheckpoint.from_payload(payload)
-    except (KeyError, TypeError, ValueError):
-        raise BetaStoreError("Unsupported watcher checkpoint") from None
+    return _read_record(WatcherCheckpoint.from_payload, payload, "Unsupported watcher checkpoint")
 
 
 def _delivery_record(payload: dict[str, Any] | None) -> PendingDelivery:
-    try:
-        if payload is None:
-            raise ValueError
-        return PendingDelivery.from_payload(payload)
-    except ValueError:
-        raise BetaStoreError("Unreadable delivery record") from None
+    return _read_record(PendingDelivery.from_payload, payload, "Unreadable delivery record")
 
 
 def _connection_rule_record(payload: dict[str, Any]) -> ConnectionRule:
     from omnigent.factory.beta.connection_rules import ConnectionRule
 
-    try:
-        return ConnectionRule.from_payload(payload)
-    except (KeyError, TypeError, ValueError):
-        raise BetaStoreError("Unreadable connection rule") from None
+    return _read_record(ConnectionRule.from_payload, payload, "Unreadable connection rule")
+
+
+def _open_counts(records: Sequence[PendingDelivery]) -> Counter[str]:
+    """Each rule's open receipts among *records*."""
+    return Counter(record.rule_id for record in records if record.state in OPEN_DELIVERY_STATES)
 
 
 class SqlAlchemyBetaFactoryStore:
@@ -1102,14 +1094,6 @@ class SqlAlchemyBetaFactoryStore:
             previous = checkpoint.previous_cursor
             low_water, high_water = checkpoint.low_water, checkpoint.high_water
             backlog = _locked_delivery_backlog(session, workspace, destination)
-            backlog = replace(
-                backlog,
-                low_water_by_rule={**backlog.low_water_by_rule, current.id: low_water},
-                rule_project_by_rule={**backlog.rule_project_by_rule, current.id: project},
-            )
-            self._put_delivery_doc(
-                session, workspace, destination, "delivery_backlog", b"backlog", now, backlog
-            )
             floor = None if low_water is None else low_water - OVERLAP_SECONDS
             window = [
                 occurrence
@@ -1207,7 +1191,12 @@ class SqlAlchemyBetaFactoryStore:
                             by_rule={**backlog.by_rule, current.id: rule_count + len(pending)}
                             if pending
                             else backlog.by_rule,
+                            # The rule registers only with an accepted page.
                             low_water_by_rule={**backlog.low_water_by_rule, current.id: low_water},
+                            rule_project_by_rule={
+                                **backlog.rule_project_by_rule,
+                                current.id: project,
+                            },
                         ),
                     )
                     self._put_delivery_doc(
@@ -1283,12 +1272,12 @@ class SqlAlchemyBetaFactoryStore:
             if recheck:
                 # Locate without locks, then lock the rule before the destination, as
                 # accept_page does; its authority is compared once both are held.
-                located = _unlocked_payload(session, workspace, receipt_pk, spec)
+                located = _locked_payload(session, receipt_pk, lock=False)
                 if located is None:
                     raise _DeliveryStateMismatch
                 owner = _delivery_record(located)
                 sources = _delivery_backlog(
-                    _unlocked_payload(session, workspace, backlog_pk, backlog_spec), repair=True
+                    _locked_payload(session, backlog_pk, lock=False), repair=True
                 ).rule_project_by_rule
                 source_project = _project(sources.get(owner.rule_id, destination))
                 rule_pk = _doc_pk(
@@ -1377,9 +1366,7 @@ class SqlAlchemyBetaFactoryStore:
         def write(session: Session) -> RecountDeliveryBacklogResult:
             self._lock_kind(session, workspace, destination, spec, now)
             records = self._scan_delivery_records(session, workspace, destination)
-            counts = Counter(
-                record.rule_id for record in records if record.state in OPEN_DELIVERY_STATES
-            )
+            counts = _open_counts(records)
             backlog = _locked_delivery_backlog(session, workspace, destination, repair=True)
             registry, sources = self._live_delivery_registry(
                 session, workspace, destination, backlog
@@ -1412,7 +1399,11 @@ class SqlAlchemyBetaFactoryStore:
     def disconnect_rule_deliveries(
         self, destination_project_id: str, rule_id: str
     ) -> DisconnectRuleDeliveriesResult:
-        """Disconnect one rule atomically, keeping its receipts while other rules share them."""
+        """Disconnect one rule atomically: cancel its open receipts and keep every receipt.
+
+        Receipts are the destination's dedupe history, so a rule connected again for the
+        same source doesn't deliver an occurrence twice.
+        """
         destination = _project(destination_project_id)
         _key(DOC_KINDS["connection_rule"], rule_id)
         if not self._gate(destination):
@@ -1431,32 +1422,19 @@ class SqlAlchemyBetaFactoryStore:
             sources = {
                 key: value for key, value in backlog.rule_project_by_rule.items() if key != rule_id
             }
-            remaining = []
-            invalidated = deleted = 0
+            counts = _open_counts(records)
+            invalidated = counts.pop(rule_id, 0)
             for record in records:
-                if record.rule_id == rule_id:
-                    if record.state in OPEN_DELIVERY_STATES:
-                        record = self._write_delivery_state(
-                            session,
-                            workspace,
-                            destination,
-                            record,
-                            "invalidated",
-                            DeliveryReason.ACCESS_UNAVAILABLE,
-                            now,
-                        )
-                        invalidated += 1
-                    # Another rule feeding this destination still dedupes against them.
-                    if not registry:
-                        self._delete_locked(
-                            session, workspace, destination, spec, record.dedup_key.encode(), now
-                        )
-                        deleted += 1
-                        continue
-                remaining.append(record)
-            counts = Counter(
-                record.rule_id for record in remaining if record.state in OPEN_DELIVERY_STATES
-            )
+                if record.rule_id == rule_id and record.state in OPEN_DELIVERY_STATES:
+                    self._write_delivery_state(
+                        session,
+                        workspace,
+                        destination,
+                        record,
+                        "invalidated",
+                        DeliveryReason.ACCESS_UNAVAILABLE,
+                        now,
+                    )
             self._put_delivery_doc(
                 session,
                 workspace,
@@ -1472,9 +1450,7 @@ class SqlAlchemyBetaFactoryStore:
                     rule_project_by_rule=sources,
                 ),
             )
-            return DisconnectRuleDeliveriesResult(
-                disconnected=True, invalidated=invalidated, deleted=deleted
-            )
+            return DisconnectRuleDeliveriesResult(disconnected=True, invalidated=invalidated)
 
         try:
             return self._write_delivery("disconnect_rule_deliveries", write)
@@ -1915,31 +1891,19 @@ class SqlAlchemyBetaFactoryStore:
                 raise BetaStoreError("Factory is off for this project")
             return False
         workspace = current_workspace_id()
+        pk = _doc_pk(workspace, project, spec.code, raw_key)
         now = int(self._clock())
 
         def write(session: Session) -> bool:
             self._assert_lease(session, lease)
-            return self._delete_locked(session, workspace, project, spec, raw_key, now)
+            found = select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
+            if session.execute(found).first() is None:
+                return False
+            session.execute(delete(SqlBetaFactoryDoc).where(*pk))
+            self._count(session, workspace, project, spec, -1, now)
+            return True
 
         return self._write("delete_doc", write)
-
-    def _delete_locked(
-        self,
-        session: Session,
-        workspace: int,
-        project: str,
-        spec: DocKind,
-        raw_key: bytes,
-        now: int,
-    ) -> bool:
-        """Delete one document under its row lock, moving its counters down with it."""
-        pk = _doc_pk(workspace, project, spec.code, raw_key)
-        found = select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
-        if session.execute(found).first() is None:
-            return False
-        session.execute(delete(SqlBetaFactoryDoc).where(*pk))
-        self._count(session, workspace, project, spec, -1, now)
-        return True
 
     def reserve_doc(
         self,

@@ -247,6 +247,20 @@ def fields_with_extensions(
     return values
 
 
+def payload_with_extensions(
+    values: dict[str, Any], *, version: int | None = None
+) -> dict[str, Any]:
+    """A record's fields, from ``asdict``, with the ``extra`` ones put back for storing.
+
+    A field named ``extra`` is dropped, as :func:`fields_with_extensions` never reads one.
+
+    :param version: The ``"v"`` to store, if any.
+    """
+    stored = {key: value for key, value in values["extra"].items() if key != "extra"}
+    stored.update((key, value) for key, value in values.items() if key != "extra")
+    return stored if version is None else {**stored, "v": version}
+
+
 #: Feature document kinds by name. A later change brings back the Inbox's attention
 #: list, so its code, 109, stays reserved. Never give it to another kind.
 DOC_KINDS: dict[str, DocKind] = {

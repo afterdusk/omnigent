@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Literal
 
-from omnigent.factory.beta.kinds import fields_with_extensions
+from omnigent.factory.beta.kinds import fields_with_extensions, payload_with_extensions
 from omnigent.factory.connectors.types import (
     COVERAGE_GAP_REASONS,
     RETRY_REASONS,
@@ -104,7 +104,7 @@ class PendingDelivery:
             raise ValueError("Invalid delivery reason")
 
     def to_payload(self) -> dict[str, Any]:
-        payload = _stored_payload(self)
+        payload = payload_with_extensions(asdict(self), version=1)
         if self.reason is None:
             payload.pop("reason")
         else:
@@ -121,13 +121,6 @@ class PendingDelivery:
             return cls(**values)
         except (KeyError, TypeError, ValueError):
             raise ValueError("Invalid delivery record") from None
-
-
-def _stored_payload(record: Any) -> dict[str, Any]:
-    """*record* as a version 1 payload, with the fields its reader didn't know put back."""
-    payload = asdict(record)
-    extra = payload.pop("extra")
-    return {**extra, **payload, "v": 1}
 
 
 def _finite_or_none(value: Any) -> bool:
@@ -164,7 +157,7 @@ class DeliveryBacklog:
         return backlog
 
     def to_payload(self) -> dict[str, Any]:
-        return _stored_payload(self)
+        return payload_with_extensions(asdict(self), version=1)
 
 
 @dataclass(frozen=True)
@@ -201,7 +194,7 @@ class WatcherCheckpoint:
         return CheckpointState.COMPLETE if self.complete else self.cursor
 
     def to_payload(self) -> dict[str, Any]:
-        return _stored_payload(self)
+        return payload_with_extensions(asdict(self), version=1)
 
 
 def delivery_key(rule: ConnectionRule, occurrence: SourceOccurrence) -> str:
@@ -251,7 +244,6 @@ class DisconnectRuleDeliveriesResult:
     disconnected: bool = False
     incomplete: bool = False
     invalidated: int = 0
-    deleted: int = 0
     gated: bool = False
 
 

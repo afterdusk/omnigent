@@ -6,7 +6,11 @@ import logging
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
-from omnigent.factory.beta.kinds import DOC_KINDS, fields_with_extensions
+from omnigent.factory.beta.kinds import (
+    DOC_KINDS,
+    fields_with_extensions,
+    payload_with_extensions,
+)
 from omnigent.factory.beta.store import (
     BetaStoreError,
     BetaUnreadableDocumentError,
@@ -148,14 +152,9 @@ class ConnectionRuleStore:
         """Insert with no expected revision, or replace exactly the revision read."""
         _require_field_types(rule)
         payload = asdict(rule)
-        extra = payload.pop("extra")
-        extra.pop("extra", None)
         for name in ("account_ref", "destination"):
-            nested = payload[name]
-            extensions = nested.pop("extra")
-            extensions.pop("extra", None)
-            payload[name] = {**extensions, **nested}
-        stored = {**extra, **payload, "v": 1}
+            payload[name] = payload_with_extensions(payload[name])
+        stored = payload_with_extensions(payload, version=1)
         require_decoded_limit("connection_rule", stored, label="A connection rule")
         return self._store.put_connection_rule(
             rule.project_id,

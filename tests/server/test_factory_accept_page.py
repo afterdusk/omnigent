@@ -19,8 +19,10 @@ from omnigent.factory.beta.acceptance import (
     OVERLAP_SECONDS,
     PROJECT_BACKLOG_LIMIT,
     RULE_BACKLOG_LIMIT,
+    DeliveryBacklog,
     DeliveryReason,
     PendingDelivery,
+    WatcherCheckpoint,
     checkpoint_reason,
     delivery_key,
     rule_authority_digest,
@@ -35,7 +37,7 @@ from omnigent.factory.connectors.types import (
     interrupted_page,
 )
 from tests._helpers.statements import recorded_statements
-from tests.factory._beta_helpers import _docs
+from tests.factory._beta_helpers import _damage, _docs
 from tests.server.test_factory_connection_rule_ownership import (
     _rule,
     _task,
@@ -555,7 +557,7 @@ def test_unknown_payload_keys_survive_all_writes(ready: Any) -> None:
 
 
 def test_receipt_cap_refuses_whole_page(ready: Any, monkeypatch: pytest.MonkeyPatch) -> None:
-    beta, _, rule = ready
+    beta, rules, rule = ready
     assert DOC_KINDS["pending_delivery"].cap == 10_000
     monkeypatch.setitem(
         DOC_KINDS, "pending_delivery", replace(DOC_KINDS["pending_delivery"], cap=3)
@@ -569,15 +571,20 @@ def test_receipt_cap_refuses_whole_page(ready: Any, monkeypatch: pytest.MonkeyPa
     before = receipts(beta, rule)
     saved_checkpoint = checkpoint(beta, rule)
     backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
+    fresh = replace(rule, id=uuid.uuid4().hex)
+    assert rules.put(fresh, expected_revision=None)
+    assert fresh.id not in backlog.payload["rule_project_by_rule"]
     result = beta.accept_page(
-        rule,
-        rule.manager_task_id,
+        fresh,
+        fresh.manager_task_id,
         PageResult((occurrence("three"), occurrence("four")), next_cursor="after"),
     )
     assert result.backlog_full
     assert result.accepted == result.duplicate == result.dropped == 0
     assert receipts(beta, rule) == before
     assert checkpoint(beta, rule) == saved_checkpoint
+    assert checkpoint(beta, fresh) is None
+    # Nothing was written: not the counts, and not the new rule's registry entries.
     assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") == backlog
     assert_backlog_matches_receipts(beta, rule)
     assert (
@@ -913,7 +920,7 @@ def test_source_item_unavailable_roundtrip_and_writer(ready: Any) -> None:
 
 
 def test_real_receipt_cap_refuses_page_and_changes_nothing(ready: Any) -> None:
-    beta, _, rule = ready
+    beta, rules, rule = ready
     beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence("old"),)))
     old_key = delivery_key(rule, occurrence("old"))
     beta.transition_delivery(rule.destination_project_id, old_key, "pending", "delivered", None)
@@ -945,14 +952,17 @@ def test_real_receipt_cap_refuses_page_and_changes_nothing(ready: Any) -> None:
     assert receipt_count(beta, rule) == cap
     before = checkpoint(beta, rule)
     backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
+    fresh = replace(rule, id=uuid.uuid4().hex)
+    assert rules.put(fresh, expected_revision=None)
+    assert fresh.id not in backlog.payload["low_water_by_rule"]
     page = PageResult((occurrence("next"),), next_cursor="after")
-    result = beta.accept_page(rule, rule.manager_task_id, page)
+    result = beta.accept_page(fresh, fresh.manager_task_id, page)
     assert result.backlog_full and result.accepted == 0
     assert receipt_count(beta, rule) == cap
     assert beta.get_doc(rule.destination_project_id, "pending_delivery", old_key) is not None
     assert checkpoint(beta, rule) == before
-    after = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog")
-    assert after.payload == backlog.payload
+    assert checkpoint(beta, fresh) is None
+    assert beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog") == backlog
 
 
 def test_shared_rule_floor_and_disconnect_preserve_dedup(ready: Any) -> None:
@@ -975,7 +985,7 @@ def test_shared_rule_floor_and_disconnect_preserve_dedup(ready: Any) -> None:
     beta.accept_page(first, first.manager_task_id, PageResult())
     assert beta.get_doc(first.destination_project_id, "pending_delivery", key) is not None
     disconnected = beta.disconnect_rule_deliveries(first.destination_project_id, first.id)
-    assert disconnected.disconnected and disconnected.deleted == 0
+    assert disconnected.disconnected
     assert beta.accept_page(second, second.manager_task_id, PageResult((shared,))).duplicate == 1
     assert beta.get_doc(first.destination_project_id, "pending_delivery", key) is not None
     beta.accept_page(
@@ -986,8 +996,8 @@ def test_shared_rule_floor_and_disconnect_preserve_dedup(ready: Any) -> None:
     assert_backlog_matches_receipts(beta, first)
 
 
-def test_disconnect_last_rule_removes_timed_and_untimed_receipts(ready: Any) -> None:
-    beta, _, rule = ready
+def test_disconnect_last_rule_keeps_dedupe_history_for_reconnect(ready: Any) -> None:
+    beta, rules, rule = ready
     page = PageResult(
         (occurrence("timed"), occurrence("untimed", when=None), occurrence("open", when=None))
     )
@@ -996,12 +1006,27 @@ def test_disconnect_last_rule_removes_timed_and_untimed_receipts(ready: Any) -> 
         beta.transition_delivery(
             rule.destination_project_id, delivery_key(rule, item), "pending", "delivered", None
         )
+    keys = {doc.key for doc in receipts(beta, rule)}
     result = beta.disconnect_rule_deliveries(rule.destination_project_id, rule.id)
-    assert result.disconnected and result.invalidated == 1 and result.deleted == 3
-    assert receipts(beta, rule) == []
+    assert result.disconnected and result.invalidated == 1
+    kept = receipts(beta, rule)
+    assert {doc.key for doc in kept} == keys
+    assert sorted(doc.payload["state"] for doc in kept) == [
+        "delivered",
+        "delivered",
+        "invalidated",
+    ]
     backlog = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload
     assert backlog["low_water_by_rule"] == {}
     assert backlog["open"] == 0 and backlog["by_rule"] == {}
+    # Remove the rule, then connect a new one for the same source and destination.
+    assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
+    again = replace(rule, id=uuid.uuid4().hex)
+    assert rules.put(again, expected_revision=None)
+    replay = beta.accept_page(again, again.manager_task_id, page)
+    assert (replay.accepted, replay.duplicate, replay.dropped) == (0, 3, 0)
+    assert {doc.key for doc in receipts(beta, rule)} == keys
+    assert_backlog_matches_receipts(beta, rule)
 
 
 def test_kept_history_cannot_be_reobserved_by_new_rule(ready: Any) -> None:
@@ -1275,3 +1300,37 @@ def test_oversized_receipt_refuses_page_and_writes_nothing(ready: Any) -> None:
     assert checkpoint(beta, rule) == saved
     after = beta.get_doc(rule.destination_project_id, "delivery_backlog", "backlog").payload
     assert after == backlog
+
+
+def test_damaged_backlog_is_unreadable_on_the_unlocked_path(ready: Any, db_uri: str) -> None:
+    beta, rules, rule = ready
+    # A rule in another project, so an empty backlog would point the check at the wrong one.
+    rule = replace(rule, id=uuid.uuid4().hex, project_id=uuid.uuid4().hex)
+    assert rules.put(rule, expected_revision=None)
+    item = replace(occurrence(), provider_instance=rule.provider_instance)
+    assert beta.accept_page(rule, rule.manager_task_id, PageResult((item,))).accepted == 1
+    before = receipts(beta, rule)
+    _damage(db_uri, rule.destination_project_id, "delivery_backlog")
+    with pytest.raises(BetaStoreError, match="Unreadable delivery backlog"):
+        beta.transition_delivery(
+            rule.destination_project_id,
+            delivery_key(rule, item),
+            "pending",
+            "delivered",
+            None,
+            expected_authority_digest=rule_authority_digest(rule),
+        )
+    assert receipts(beta, rule) == before
+
+
+def test_field_named_extra_is_dropped_on_write_as_rules_do(ready: Any) -> None:
+    beta, rules, rule = ready
+    beta.accept_page(rule, rule.manager_task_id, PageResult((occurrence(),)))
+    record = PendingDelivery.from_payload(receipts(beta, rule)[0].payload)
+    unknown = {"future": 1, "extra": "dropped"}
+    assert replace(record, extra=unknown).to_payload() == {**record.to_payload(), "future": 1}
+    for empty in (DeliveryBacklog(), WatcherCheckpoint()):
+        assert replace(empty, extra=unknown).to_payload() == {**empty.to_payload(), "future": 1}
+    assert rules.put(replace(rule, revision=2, extra=unknown), expected_revision=1)
+    stored = beta.get_doc(rule.project_id, "connection_rule", rule.id).payload
+    assert stored["future"] == 1 and "extra" not in stored
