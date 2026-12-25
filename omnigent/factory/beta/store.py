@@ -30,6 +30,7 @@ data may be lost, payloads carry ``{"v": n}``, and reads skip rows they can't op
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
@@ -39,9 +40,9 @@ import threading
 import time
 from collections import Counter, OrderedDict, defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, Generic, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Generic, TypeVar, cast
 
 import zstandard
 from sqlalchemy import (
@@ -56,7 +57,7 @@ from sqlalchemy import (
     type_coerce,
     update,
 )
-from sqlalchemy.exc import IntegrityError, StatementError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError, StatementError
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
@@ -99,6 +100,26 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.factory.background import ProjectFilter
+from omnigent.factory.beta.acceptance import (
+    ALLOWED_DELIVERY_TRANSITIONS,
+    OPEN_DELIVERY_STATES,
+    OVERLAP_SECONDS,
+    PROJECT_BACKLOG_LIMIT,
+    RULE_BACKLOG_LIMIT,
+    AcceptPageResult,
+    DeliveryBacklog,
+    DeliveryReason,
+    DeliveryState,
+    DeliveryTarget,
+    DisconnectRuleDeliveriesResult,
+    PendingDelivery,
+    RecountDeliveryBacklogResult,
+    TransitionDeliveryResult,
+    WatcherCheckpoint,
+    checkpoint_reason,
+    delivery_key,
+    rule_authority_digest,
+)
 from omnigent.factory.beta.kinds import (
     COUNTER_KIND_CODE,
     DOC_KINDS,
@@ -113,8 +134,12 @@ from omnigent.factory.beta.kinds import (
     key_format,
 )
 from omnigent.factory.beta.kpi_models import parse_revision
+from omnigent.factory.connectors.types import CheckpointState, PageResult, unseen_occurrences
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
+
+if TYPE_CHECKING:
+    from omnigent.factory.beta.connection_rules import ConnectionRule
 
 _logger = logging.getLogger(__name__)
 
@@ -741,6 +766,95 @@ def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | N
     return None if row is None else _readable(row[0], max_decoded_bytes=DECODED_LIMITS.get(row[1]))
 
 
+class _DeliveryBacklogFull(Exception):
+    """Roll back a page savepoint when no backlog capacity remains."""
+
+
+class _DeliveryStateMismatch(Exception):
+    """Roll back even a newly initialized kind lock on a transition mismatch."""
+
+
+class _DeliveryRepairIncomplete(Exception):
+    """A bounded repair cannot establish an exact count."""
+
+
+def require_decoded_limit(kind: str, payload: dict[str, Any], *, label: str) -> None:
+    """Refuse *payload* when its kind's readers would treat it as damaged.
+
+    :raises BetaStoreError: When its JSON is larger than the kind's decoded limit.
+    """
+    limit = DOC_KINDS[kind].max_decoded_bytes
+    text = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    if limit is not None and len(text.encode("utf-8")) > limit:
+        raise BetaStoreError(f"{label} holds at most {limit} bytes")
+
+
+def _compare_locked(
+    session: Session, pk: tuple[Any, ...], matches: Callable[[dict[str, Any]], bool] | None
+) -> dict[str, Any] | None:
+    """Lock a document's row; its payload when it's present, readable and *matches*.
+
+    :raises EnvelopeCipherUnavailableError: When the payload can't be opened now.
+    """
+    current = _locked_payload(session, pk)
+    if not current or (matches is not None and not matches(current)):
+        return None
+    return current
+
+
+def _unlocked_payload(
+    session: Session, workspace: int, pk: tuple[Any, ...], spec: DocKind
+) -> dict[str, Any] | None:
+    """A document's payload read without a row lock, ``None`` when missing or damaged."""
+    stored = session.scalar(select(_RAW_DOC_PAYLOAD).where(*pk))
+    if stored is None:
+        return None
+    return _open_page(workspace, [stored], max_decoded_bytes=spec.max_decoded_bytes)[0]
+
+
+def _delivery_backlog(payload: dict[str, Any] | None, *, repair: bool = False) -> DeliveryBacklog:
+    if payload is None:
+        return DeliveryBacklog()
+    try:
+        return DeliveryBacklog.from_payload(payload, repair=repair)
+    except (KeyError, TypeError, ValueError):
+        raise BetaStoreError("Unreadable delivery backlog") from None
+
+
+def _locked_delivery_backlog(
+    session: Session, workspace: int, destination: str, *, repair: bool = False
+) -> DeliveryBacklog:
+    pk = _doc_pk(workspace, destination, DOC_KINDS["delivery_backlog"].code, b"backlog")
+    return _delivery_backlog(_locked_payload(session, pk), repair=repair)
+
+
+def _watcher_checkpoint(payload: dict[str, Any] | None) -> WatcherCheckpoint:
+    if payload is None:
+        return WatcherCheckpoint()
+    try:
+        return WatcherCheckpoint.from_payload(payload)
+    except (KeyError, TypeError, ValueError):
+        raise BetaStoreError("Unsupported watcher checkpoint") from None
+
+
+def _delivery_record(payload: dict[str, Any] | None) -> PendingDelivery:
+    try:
+        if payload is None:
+            raise ValueError
+        return PendingDelivery.from_payload(payload)
+    except ValueError:
+        raise BetaStoreError("Unreadable delivery record") from None
+
+
+def _connection_rule_record(payload: dict[str, Any]) -> ConnectionRule:
+    from omnigent.factory.beta.connection_rules import ConnectionRule
+
+    try:
+        return ConnectionRule.from_payload(payload)
+    except (KeyError, TypeError, ValueError):
+        raise BetaStoreError("Unreadable connection rule") from None
+
+
 class SqlAlchemyBetaFactoryStore:
     """Beta Factory documents and events, through the shared database engine.
 
@@ -946,6 +1060,535 @@ class SqlAlchemyBetaFactoryStore:
             return True
 
         return self._write("save_connection_rule", write)
+
+    # Delivery, invalidation, repair and disconnect removal belong here;
+    # callers must use these operations rather than write states or counters directly.
+    def accept_page(
+        self, rule: ConnectionRule, task_id: str, page: PageResult
+    ) -> AcceptPageResult:
+        """Fence a watcher by its task; retain receipts atomically before confirming its page."""
+        project = _project(rule.project_id)
+        if not self._gate(project):
+            return AcceptPageResult(gated=True)
+        workspace, now = current_workspace_id(), int(self._clock())
+        rule_spec = _doc_kind("connection_rule", project)
+        checkpoint_spec = _doc_kind("watcher_checkpoint", project)
+        receipt_spec = DOC_KINDS["pending_delivery"]
+        rule_key = _key(rule_spec, rule.id)
+        self._take_write(workspace, project, "watcher_checkpoint", checkpoint_spec)
+        self._take_write(
+            workspace, _project(rule.destination_project_id), "pending_delivery", receipt_spec
+        )
+
+        def write(session: Session) -> AcceptPageResult:
+            payload = _compare_locked(
+                session,
+                _doc_pk(workspace, project, rule_spec.code, rule_key),
+                lambda stored: _connection_rule_record(stored).manager_task_id == task_id,
+            )
+            if payload is None:
+                return AcceptPageResult(stale=True)
+            current = _connection_rule_record(payload)
+            destination = _project(current.destination_project_id)
+            if not self._gate(destination):
+                return AcceptPageResult(gated=True)
+            # All receipt writers serialize on the destination kind before counting.
+            self._lock_kind(session, workspace, destination, receipt_spec, now)
+            checkpoint = _watcher_checkpoint(
+                _locked_payload(
+                    session, _doc_pk(workspace, project, checkpoint_spec.code, rule_key)
+                )
+            )
+            previous = checkpoint.previous_cursor
+            low_water, high_water = checkpoint.low_water, checkpoint.high_water
+            backlog = _locked_delivery_backlog(session, workspace, destination)
+            backlog = replace(
+                backlog,
+                low_water_by_rule={**backlog.low_water_by_rule, current.id: low_water},
+                rule_project_by_rule={**backlog.rule_project_by_rule, current.id: project},
+            )
+            self._put_delivery_doc(
+                session, workspace, destination, "delivery_backlog", b"backlog", now, backlog
+            )
+            floor = None if low_water is None else low_water - OVERLAP_SECONDS
+            window = [
+                occurrence
+                for occurrence in page.occurrences
+                if floor is None
+                or occurrence.occurred_at is None
+                or occurrence.occurred_at.timestamp() >= floor
+            ]
+            keys = {
+                occurrence.identity: delivery_key(current, occurrence) for occurrence in window
+            }
+            stored_keys = (
+                {
+                    key.decode()
+                    for key in session.scalars(
+                        select(SqlBetaFactoryDoc.doc_key).where(
+                            SqlBetaFactoryDoc.workspace_id == workspace,
+                            SqlBetaFactoryDoc.project_id == destination,
+                            SqlBetaFactoryDoc.kind == receipt_spec.code,
+                            SqlBetaFactoryDoc.doc_key.in_({key.encode() for key in keys.values()}),
+                        )
+                    )
+                }
+                if keys
+                else set()
+            )
+            fresh = unseen_occurrences(
+                window,
+                frozenset(identity for identity, key in keys.items() if key in stored_keys),
+            )
+            pending = []
+            for occurrence in fresh:
+                occurred_at = (
+                    occurrence.occurred_at.timestamp() if occurrence.occurred_at else None
+                )
+                if occurred_at is not None:
+                    high_water = (
+                        max(high_water, occurred_at) if high_water is not None else occurred_at
+                    )
+                pending.append(
+                    PendingDelivery(
+                        dedup_key=keys[occurrence.identity],
+                        rule_id=current.id,
+                        rule_revision=current.revision,
+                        authority_digest=rule_authority_digest(current),
+                        principal_user_id=current.account_ref.principal_user_id,
+                        connection_ref=current.account_ref.connection_ref,
+                        destination_kind=current.destination.kind,
+                        stage_id=current.destination.stage_id,
+                        destination_project_id=destination,
+                        provider=occurrence.provider,
+                        provider_instance=occurrence.provider_instance,
+                        item_id=occurrence.item_id,
+                        event=occurrence.event,
+                        occurrence_id=occurrence.occurrence_id,
+                        occurred_at=occurred_at,
+                        state="pending",
+                        created_at=now,
+                    )
+                )
+            rule_count = backlog.by_rule.get(current.id, 0)
+            try:
+                with session.begin_nested():
+                    if (
+                        rule_count + len(pending) > RULE_BACKLOG_LIMIT
+                        or backlog.open + len(pending) > PROJECT_BACKLOG_LIMIT
+                    ):
+                        raise _DeliveryBacklogFull
+                    for receipt in pending:
+                        self._put_delivery_doc(
+                            session,
+                            workspace,
+                            destination,
+                            "pending_delivery",
+                            receipt.dedup_key.encode(),
+                            now,
+                            receipt,
+                            insert_only=True,
+                        )
+                    cursor = page.confirmed_cursor(previous, durably_accepted=True)
+                    gap = checkpoint_reason(page.coverage_gap, gap=True)
+                    retry = checkpoint_reason(page.retry_reason)
+                    if cursor is CheckpointState.COMPLETE and not gap and not retry:
+                        low_water = high_water
+                    self._put_delivery_doc(
+                        session,
+                        workspace,
+                        destination,
+                        "delivery_backlog",
+                        b"backlog",
+                        now,
+                        replace(
+                            backlog,
+                            open=backlog.open + len(pending),
+                            by_rule={**backlog.by_rule, current.id: rule_count + len(pending)}
+                            if pending
+                            else backlog.by_rule,
+                            low_water_by_rule={**backlog.low_water_by_rule, current.id: low_water},
+                        ),
+                    )
+                    self._put_delivery_doc(
+                        session,
+                        workspace,
+                        project,
+                        "watcher_checkpoint",
+                        rule_key,
+                        now,
+                        replace(
+                            checkpoint,
+                            cursor=None if isinstance(cursor, CheckpointState) else cursor,
+                            complete=cursor is CheckpointState.COMPLETE,
+                            low_water=low_water,
+                            high_water=high_water,
+                            accepted=len(pending),
+                            duplicate=len(window) - len(fresh),
+                            dropped=len(page.occurrences) - len(window),
+                            coverage_gap=gap,
+                            retry_reason=retry,
+                        ),
+                    )
+                    return AcceptPageResult(
+                        len(pending),
+                        len(window) - len(fresh),
+                        len(page.occurrences) - len(window),
+                        new_cursor=cursor,
+                        coverage_gap=gap,
+                        retry_reason=retry,
+                    )
+
+            except _DeliveryBacklogFull:
+                return AcceptPageResult(backlog_full=True, new_cursor=previous)
+            except BetaCapError as error:
+                if error.limit == "pending_delivery":
+                    return AcceptPageResult(backlog_full=True, new_cursor=previous)
+                raise
+
+        return self._write_delivery("accept_connection_page", write)
+
+    def transition_delivery(
+        self,
+        destination_project_id: str,
+        dedup_key: str,
+        from_state: DeliveryState,
+        to_state: DeliveryTarget,
+        reason: DeliveryReason | None = None,
+        *,
+        expected_authority_digest: str | None = None,
+    ) -> TransitionDeliveryResult:
+        """Transition atomically; live delivery wiring must pass the authority digest."""
+        destination = _project(destination_project_id)
+        spec = DOC_KINDS["pending_delivery"]
+        backlog_spec = DOC_KINDS["delivery_backlog"]
+        rule_spec = DOC_KINDS["connection_rule"]
+        raw_key = _key(spec, dedup_key)
+        if not self._gate(destination):
+            return TransitionDeliveryResult(gated=True)
+        if (from_state, to_state) not in ALLOWED_DELIVERY_TRANSITIONS or (
+            to_state == "held" and reason is DeliveryReason.RULE_CHANGED
+        ):
+            return TransitionDeliveryResult(invalid_transition=True)
+        workspace, now = current_workspace_id(), int(self._clock())
+        self._take_write(workspace, destination, "pending_delivery", spec)
+        receipt_pk = _doc_pk(workspace, destination, spec.code, raw_key)
+        backlog_pk = _doc_pk(workspace, destination, backlog_spec.code, b"backlog")
+        recheck = expected_authority_digest is not None and to_state in {"held", "delivered"}
+
+        def write(session: Session) -> TransitionDeliveryResult:
+            owner: PendingDelivery | None = None
+            source_project = destination
+            rule_pk: tuple[Any, ...] | None = None
+            if recheck:
+                # Locate without locks, then lock the rule before the destination, as
+                # accept_page does; its authority is compared once both are held.
+                located = _unlocked_payload(session, workspace, receipt_pk, spec)
+                if located is None:
+                    raise _DeliveryStateMismatch
+                owner = _delivery_record(located)
+                sources = _delivery_backlog(
+                    _unlocked_payload(session, workspace, backlog_pk, backlog_spec), repair=True
+                ).rule_project_by_rule
+                source_project = _project(sources.get(owner.rule_id, destination))
+                rule_pk = _doc_pk(
+                    workspace, source_project, rule_spec.code, _key(rule_spec, owner.rule_id)
+                )
+                if (
+                    session.execute(
+                        select(SqlBetaFactoryDoc.updated_at).where(*rule_pk).with_for_update()
+                    ).first()
+                    is None
+                ):
+                    raise _DeliveryStateMismatch
+            self._lock_kind(session, workspace, destination, spec, now)
+            payload = _compare_locked(
+                session, receipt_pk, lambda stored: _delivery_record(stored).state == from_state
+            )
+            if payload is None:
+                raise _DeliveryStateMismatch
+            current = _delivery_record(payload)
+            backlog = _locked_delivery_backlog(session, workspace, destination)
+            if rule_pk is not None:
+
+                def authorizes(stored: dict[str, Any]) -> bool:
+                    rule = _connection_rule_record(stored)
+                    return (
+                        rule_authority_digest(rule) == expected_authority_digest
+                        and rule.desired_state == "active"
+                        and rule.provider == current.provider
+                        and rule.provider_instance == current.provider_instance
+                    )
+
+                if (
+                    owner is None
+                    or current.rule_id != owner.rule_id
+                    or backlog.rule_project_by_rule.get(current.rule_id, destination)
+                    != source_project
+                    or _compare_locked(session, rule_pk, authorizes) is None
+                ):
+                    raise _DeliveryStateMismatch
+            delta = int(to_state in OPEN_DELIVERY_STATES) - int(from_state in OPEN_DELIVERY_STATES)
+            if delta:
+                counts = dict(backlog.by_rule)
+                count = counts.get(current.rule_id, 0) + delta
+                total = backlog.open + delta
+                if count < 0 or total < 0:
+                    raise BetaStoreError("Delivery backlog needs repair")
+                if count:
+                    counts[current.rule_id] = count
+                else:
+                    counts.pop(current.rule_id, None)
+                self._put_delivery_doc(
+                    session,
+                    workspace,
+                    destination,
+                    "delivery_backlog",
+                    b"backlog",
+                    now,
+                    replace(backlog, open=total, by_rule=counts),
+                )
+            self._write_delivery_state(
+                session, workspace, destination, current, to_state, reason, now
+            )
+            return TransitionDeliveryResult(changed=True)
+
+        try:
+            return self._write_delivery("transition_delivery", write)
+        except _DeliveryStateMismatch:
+            return TransitionDeliveryResult(mismatch=True)
+
+    def recount_delivery_backlog(
+        self, destination_project_id: str, rule_id: str | None = None
+    ) -> RecountDeliveryBacklogResult:
+        """Repair only, never per poll: rebuild every destination count in one capped scan.
+
+        Report the requested rule's open count, or the destination total when omitted.
+        """
+        destination = _project(destination_project_id)
+        if rule_id is not None:
+            _key(DOC_KINDS["connection_rule"], rule_id)
+        if not self._gate(destination):
+            return RecountDeliveryBacklogResult(gated=True)
+        workspace, now = current_workspace_id(), int(self._clock())
+        spec = DOC_KINDS["pending_delivery"]
+        self._take_write(workspace, destination, "delivery_backlog", DOC_KINDS["delivery_backlog"])
+
+        def write(session: Session) -> RecountDeliveryBacklogResult:
+            self._lock_kind(session, workspace, destination, spec, now)
+            records = self._scan_delivery_records(session, workspace, destination)
+            counts = Counter(
+                record.rule_id for record in records if record.state in OPEN_DELIVERY_STATES
+            )
+            backlog = _locked_delivery_backlog(session, workspace, destination, repair=True)
+            registry, sources = self._live_delivery_registry(
+                session, workspace, destination, backlog
+            )
+            total = sum(counts.values())
+            self._put_delivery_doc(
+                session,
+                workspace,
+                destination,
+                "delivery_backlog",
+                b"backlog",
+                now,
+                replace(
+                    backlog,
+                    open=total,
+                    by_rule=dict(counts),
+                    low_water_by_rule=registry,
+                    rule_project_by_rule=sources,
+                ),
+            )
+            return RecountDeliveryBacklogResult(
+                recounted=True, open_count=counts[rule_id] if rule_id is not None else total
+            )
+
+        try:
+            return self._write_delivery("recount_delivery_backlog", write)
+        except _DeliveryRepairIncomplete:
+            return RecountDeliveryBacklogResult(incomplete=True)
+
+    def disconnect_rule_deliveries(
+        self, destination_project_id: str, rule_id: str
+    ) -> DisconnectRuleDeliveriesResult:
+        """Disconnect one rule atomically, keeping its receipts while other rules share them."""
+        destination = _project(destination_project_id)
+        _key(DOC_KINDS["connection_rule"], rule_id)
+        if not self._gate(destination):
+            return DisconnectRuleDeliveriesResult(gated=True)
+        workspace, now = current_workspace_id(), int(self._clock())
+        spec = DOC_KINDS["pending_delivery"]
+        self._take_write(workspace, destination, "pending_delivery", spec)
+
+        def write(session: Session) -> DisconnectRuleDeliveriesResult:
+            self._lock_kind(session, workspace, destination, spec, now)
+            records = self._scan_delivery_records(session, workspace, destination)
+            backlog = _locked_delivery_backlog(session, workspace, destination, repair=True)
+            registry = {
+                key: value for key, value in backlog.low_water_by_rule.items() if key != rule_id
+            }
+            sources = {
+                key: value for key, value in backlog.rule_project_by_rule.items() if key != rule_id
+            }
+            remaining = []
+            invalidated = deleted = 0
+            for record in records:
+                if record.rule_id == rule_id:
+                    if record.state in OPEN_DELIVERY_STATES:
+                        record = self._write_delivery_state(
+                            session,
+                            workspace,
+                            destination,
+                            record,
+                            "invalidated",
+                            DeliveryReason.ACCESS_UNAVAILABLE,
+                            now,
+                        )
+                        invalidated += 1
+                    # Another rule feeding this destination still dedupes against them.
+                    if not registry:
+                        self._delete_locked(
+                            session, workspace, destination, spec, record.dedup_key.encode(), now
+                        )
+                        deleted += 1
+                        continue
+                remaining.append(record)
+            counts = Counter(
+                record.rule_id for record in remaining if record.state in OPEN_DELIVERY_STATES
+            )
+            self._put_delivery_doc(
+                session,
+                workspace,
+                destination,
+                "delivery_backlog",
+                b"backlog",
+                now,
+                replace(
+                    backlog,
+                    open=sum(counts.values()),
+                    by_rule=dict(counts),
+                    low_water_by_rule=registry,
+                    rule_project_by_rule=sources,
+                ),
+            )
+            return DisconnectRuleDeliveriesResult(
+                disconnected=True, invalidated=invalidated, deleted=deleted
+            )
+
+        try:
+            return self._write_delivery("disconnect_rule_deliveries", write)
+        except _DeliveryRepairIncomplete:
+            return DisconnectRuleDeliveriesResult(incomplete=True)
+
+    def _scan_delivery_records(
+        self, session: Session, workspace: int, destination: str
+    ) -> list[PendingDelivery]:
+        spec = DOC_KINDS["pending_delivery"]
+        rows = session.scalars(
+            select(_RAW_DOC_PAYLOAD)
+            .where(
+                SqlBetaFactoryDoc.workspace_id == workspace,
+                SqlBetaFactoryDoc.project_id == destination,
+                SqlBetaFactoryDoc.kind == spec.code,
+            )
+            .limit(spec.cap + 1)
+        ).all()
+        if len(rows) > spec.cap:
+            raise _DeliveryRepairIncomplete
+        payloads = _open_page(workspace, rows, max_decoded_bytes=spec.max_decoded_bytes)
+        return [_delivery_record(payload) for payload in payloads]
+
+    @staticmethod
+    def _live_delivery_registry(
+        session: Session, workspace: int, destination: str, backlog: DeliveryBacklog
+    ) -> tuple[dict[str, float | None], dict[str, str]]:
+        registry = backlog.low_water_by_rule
+        sources = backlog.rule_project_by_rule
+        grouped: dict[str, list[str]] = defaultdict(list)
+        for rule_id in registry:
+            grouped[sources.get(rule_id, destination)].append(rule_id)
+        live = set()
+        for project, rule_ids in grouped.items():
+            live.update(
+                key.decode()
+                for key in session.scalars(
+                    select(SqlBetaFactoryDoc.doc_key)
+                    .where(
+                        SqlBetaFactoryDoc.workspace_id == workspace,
+                        SqlBetaFactoryDoc.project_id == project,
+                        SqlBetaFactoryDoc.kind == DOC_KINDS["connection_rule"].code,
+                        SqlBetaFactoryDoc.doc_key.in_([rule_id.encode() for rule_id in rule_ids]),
+                    )
+                    .limit(len(rule_ids))
+                )
+            )
+        return (
+            {key: value for key, value in registry.items() if key in live},
+            {key: value for key, value in sources.items() if key in live},
+        )
+
+    def _write_delivery_state(
+        self,
+        session: Session,
+        workspace: int,
+        destination: str,
+        current: PendingDelivery,
+        to_state: DeliveryTarget,
+        reason: DeliveryReason | None,
+        now: int,
+    ) -> PendingDelivery:
+        try:
+            changed = replace(current, state=to_state, reason=reason)
+        except ValueError:
+            raise BetaStoreError("Invalid delivery transition reason") from None
+        self._put_delivery_doc(
+            session,
+            workspace,
+            destination,
+            "pending_delivery",
+            current.dedup_key.encode(),
+            now,
+            changed,
+            exists=True,
+        )
+        return changed
+
+    def _put_delivery_doc(
+        self,
+        session: Session,
+        workspace: int,
+        project: str,
+        kind: str,
+        key: bytes,
+        now: int,
+        record: PendingDelivery | DeliveryBacklog | WatcherCheckpoint,
+        *,
+        insert_only: bool = False,
+        exists: bool | None = None,
+    ) -> None:
+        """Write a delivery record no larger than its kind's readers accept."""
+        payload = record.to_payload()
+        require_decoded_limit(kind, payload, label=f"A {kind} document")
+        self._upsert(
+            session,
+            workspace,
+            project,
+            DOC_KINDS[kind],
+            key,
+            now,
+            payload,
+            insert_only=insert_only,
+            exists=exists,
+        )
+
+    def _write_delivery(self, operation: str, callback: Callable[[Session], _T]) -> _T:
+        try:
+            return self._write(operation, callback)
+        except BetaValueTooLargeError:
+            raise BetaValueTooLargeError("Unable to persist delivery data") from None
+        except SQLAlchemyError:
+            raise BetaStoreError("Unable to persist delivery data") from None
 
     def append_kpi_revision(
         self,
@@ -1272,19 +1915,31 @@ class SqlAlchemyBetaFactoryStore:
                 raise BetaStoreError("Factory is off for this project")
             return False
         workspace = current_workspace_id()
-        pk = _doc_pk(workspace, project, spec.code, raw_key)
         now = int(self._clock())
 
         def write(session: Session) -> bool:
             self._assert_lease(session, lease)
-            found = select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
-            if session.execute(found).first() is None:
-                return False
-            session.execute(delete(SqlBetaFactoryDoc).where(*pk))
-            self._count(session, workspace, project, spec, -1, now)
-            return True
+            return self._delete_locked(session, workspace, project, spec, raw_key, now)
 
         return self._write("delete_doc", write)
+
+    def _delete_locked(
+        self,
+        session: Session,
+        workspace: int,
+        project: str,
+        spec: DocKind,
+        raw_key: bytes,
+        now: int,
+    ) -> bool:
+        """Delete one document under its row lock, moving its counters down with it."""
+        pk = _doc_pk(workspace, project, spec.code, raw_key)
+        found = select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update()
+        if session.execute(found).first() is None:
+            return False
+        session.execute(delete(SqlBetaFactoryDoc).where(*pk))
+        self._count(session, workspace, project, spec, -1, now)
+        return True
 
     def reserve_doc(
         self,
@@ -1394,10 +2049,8 @@ class SqlAlchemyBetaFactoryStore:
         pk = _doc_pk(workspace, project, spec.code, raw_key)
 
         def write(session: Session) -> bool:
-            current = _locked_payload(session, pk)
-            if not current:
-                return False
-            if matches is not None and not matches(current):
+            current = _compare_locked(session, pk, matches)
+            if current is None:
                 return False
             changed = change(current)
             if changed is None:
