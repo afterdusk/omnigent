@@ -403,8 +403,7 @@ def test_counter_invariant_after_accept_replay_stale_and_full(ready: Any) -> Non
         == 1
     )
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
-    result = beta.recount_delivery_backlog(rule.project_id)
-    assert result.recounted and not result.incomplete
+    assert beta.recount_delivery_backlog(rule.project_id).recounted
     assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload == backlog.payload
     assert_backlog_matches_receipts(beta, rule)
 
@@ -680,30 +679,28 @@ def test_invalid_transition_graph_writes_nothing(ready: Any, source: Any, target
     assert_backlog_matches_receipts(beta, rule)
 
 
-def test_recount_uses_receipt_cap_with_overflow_probe(
-    ready: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_recount_reads_every_page(ready: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     beta, _, rule = ready
-    page = PageResult((occurrence("one"), occurrence("two")))
+    page = PageResult((occurrence("one"), occurrence("two"), occurrence("three")))
     beta.accept_page(rule, rule.manager_task_id, page)
-    for item in page.occurrences:
-        beta.transition_delivery(
-            rule.project_id, delivery_key(rule, item), "pending", "delivered", None
-        )
+    beta.transition_delivery(
+        rule.project_id, delivery_key(rule, occurrence("one")), "pending", "delivered"
+    )
     beta.put_doc(
         rule.project_id,
         "delivery_backlog",
         "backlog",
         {"v": 1, "open": 7, "by_connection": {rule.id: 7}},
     )
-    spec = DOC_KINDS["pending_delivery"]
-    monkeypatch.setitem(DOC_KINDS, "pending_delivery", replace(spec, cap=1))
-    before = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
-    assert beta.recount_delivery_backlog(rule.project_id).incomplete
-    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == before
-    monkeypatch.setitem(DOC_KINDS, "pending_delivery", replace(spec, cap=2))
-    result = beta.recount_delivery_backlog(rule.project_id)
-    assert result.recounted and not result.incomplete
+    monkeypatch.setattr("omnigent.factory.beta.store.PAGE_MAX", 1)
+    assert beta.recount_delivery_backlog(rule.project_id).recounted
+    assert_backlog_matches_receipts(beta, rule)
+    # Past the pages its cap allows, recount stops and changes nothing.
+    monkeypatch.setitem(
+        DOC_KINDS, "pending_delivery", replace(DOC_KINDS["pending_delivery"], cap=2)
+    )
+    with pytest.raises(BetaStoreError, match="exceed their cap"):
+        beta.recount_delivery_backlog(rule.project_id)
     assert_backlog_matches_receipts(beta, rule)
 
 
@@ -773,7 +770,7 @@ def test_recount_actual_receipt_cap_within_time_budget(ready: Any) -> None:
         f"delivery backlog benchmark: receipts={cap}, "
         f"seed_seconds={seed_seconds:.6f}, recount_seconds={recount_seconds:.6f}"
     )
-    assert result.recounted and not result.incomplete
+    assert result.recounted
     assert len(receipts(beta, rule)) == cap
     assert_backlog_matches_receipts(beta, rule)
     # Wall time is a latency budget: checked only in the latency lane, on SQLite.
@@ -987,6 +984,12 @@ def test_disconnect_last_connection_keeps_dedupe_history_for_reconnect(ready: An
             rule.project_id, delivery_key(rule, item), "pending", "delivered", None
         )
     keys = {doc.key for doc in receipts(beta, rule)}
+    before = receipts(beta, rule)
+    refused = beta.disconnect_connection_deliveries(rule.project_id, rule.id)
+    assert refused.rule_present and not refused.disconnected
+    assert receipts(beta, rule) == before
+    # Remove the rule, then connect a new one for the same source and destination.
+    assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
     result = beta.disconnect_connection_deliveries(rule.project_id, rule.id)
     assert result.disconnected and result.invalidated == 1
     kept = receipts(beta, rule)
@@ -999,8 +1002,6 @@ def test_disconnect_last_connection_keeps_dedupe_history_for_reconnect(ready: An
     backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
     assert backlog["project_by_connection"] == {}
     assert backlog["open"] == 0 and backlog["by_connection"] == {}
-    # Remove the rule, then connect a new one for the same source and destination.
-    assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
     again = replace(rule, id=uuid.uuid4().hex)
     assert rules.put(again, expected_revision=None)
     replay = beta.accept_page(again, again.manager_task_id, page)
@@ -1047,21 +1048,22 @@ def test_recount_removes_deleted_rule_from_registry(ready: Any) -> None:
     assert backlog["project_by_connection"] == {rule.id: rule.project_id}
 
 
-def test_disconnect_capped_scan_and_gate_write_nothing(
+def test_disconnect_pages_and_gate_write_nothing(
     ready: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    beta, _, rule = ready
-    beta.accept_page(
-        rule, rule.manager_task_id, PageResult((occurrence("one"), occurrence("two")))
-    )
-    before = receipts(beta, rule)
-    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog")
-    monkeypatch.setitem(
-        DOC_KINDS, "pending_delivery", replace(DOC_KINDS["pending_delivery"], cap=1)
-    )
-    assert beta.disconnect_connection_deliveries(rule.project_id, rule.id).incomplete
-    assert receipts(beta, rule) == before
-    assert beta.get_doc(rule.project_id, "delivery_backlog", "backlog") == backlog
+    beta, rules, rule = ready
+    other = replace(rule, id=uuid.uuid4().hex)
+    assert rules.put(other, expected_revision=None)
+    beta.accept_page(other, other.manager_task_id, PageResult((occurrence("other"),)))
+    page = PageResult((occurrence("one"), occurrence("two"), occurrence("three")))
+    beta.accept_page(rule, rule.manager_task_id, page)
+    assert beta.delete_doc(rule.project_id, "connection_rule", rule.id)
+    monkeypatch.setattr("omnigent.factory.beta.store.PAGE_MAX", 1)
+    result = beta.disconnect_connection_deliveries(rule.project_id, rule.id)
+    assert result.disconnected and result.invalidated == len(page.occurrences)
+    assert_backlog_matches_receipts(beta, rule)
+    backlog = beta.get_doc(rule.project_id, "delivery_backlog", "backlog").payload
+    assert backlog["project_by_connection"] == {other.id: other.project_id}
     closed = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _: False)
     with recorded_statements(engines=[beta._engine]) as statements:
         assert closed.disconnect_connection_deliveries(rule.project_id, rule.id).gated

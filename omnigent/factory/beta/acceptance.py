@@ -244,21 +244,19 @@ class TransitionDeliveryResult:
     changed: bool = False
     mismatch: bool = False
     invalid_transition: bool = False
-    backlog_full: bool = False
     gated: bool = False
 
 
 @dataclass(frozen=True)
 class RecountDeliveryBacklogResult:
     recounted: bool = False
-    incomplete: bool = False
     gated: bool = False
 
 
 @dataclass(frozen=True)
 class DisconnectConnectionDeliveriesResult:
     disconnected: bool = False
-    incomplete: bool = False
+    rule_present: bool = False
     invalidated: int = 0
     gated: bool = False
 

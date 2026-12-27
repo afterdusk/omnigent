@@ -793,10 +793,6 @@ class _DeliveryStateMismatch(Exception):
     """Roll back even a newly initialized kind lock on a transition mismatch."""
 
 
-class _DeliveryRepairIncomplete(Exception):
-    """A bounded repair cannot establish an exact count."""
-
-
 def decoded_size_fits(kind: str, payload: dict[str, Any]) -> bool:
     """Whether *payload*'s JSON fits its kind's decoded limit, counted in UTF-8 bytes."""
     limit = DOC_KINDS[kind].max_decoded_bytes
@@ -847,6 +843,16 @@ def _locked_delivery_backlog(
 ) -> DeliveryBacklog:
     pk = _doc_pk(workspace, destination, DOC_KINDS["delivery_backlog"].code, b"backlog")
     return _delivery_backlog(_locked_payload(session, pk), repair=repair)
+
+
+def _locked_rule(
+    session: Session, workspace: int, project: str, connection_id: str
+) -> tuple[Any, ...] | None:
+    """Lock a connection's rule row in *project*; its primary key, or ``None`` when missing."""
+    spec = DOC_KINDS["connection_rule"]
+    pk = _doc_pk(workspace, project, spec.code, _key(spec, connection_id))
+    found = session.execute(select(SqlBetaFactoryDoc.updated_at).where(*pk).with_for_update())
+    return None if found.first() is None else pk
 
 
 def _watcher_checkpoint(payload: dict[str, Any] | None) -> WatcherCheckpoint:
@@ -1276,7 +1282,6 @@ class SqlAlchemyBetaFactoryStore:
         destination = _project(project_id)
         spec = DOC_KINDS["pending_delivery"]
         backlog_spec = DOC_KINDS["delivery_backlog"]
-        rule_spec = DOC_KINDS["connection_rule"]
         raw_key = _key(spec, dedup_key)
         if not self._gate(destination):
             return TransitionDeliveryResult(gated=True)
@@ -1307,15 +1312,8 @@ class SqlAlchemyBetaFactoryStore:
                 source_project = _project(sources.get(owner.connection_id, destination))
                 if not self._gate(source_project):
                     return TransitionDeliveryResult(gated=True)
-                rule_pk = _doc_pk(
-                    workspace, source_project, rule_spec.code, _key(rule_spec, owner.connection_id)
-                )
-                if (
-                    session.execute(
-                        select(SqlBetaFactoryDoc.updated_at).where(*rule_pk).with_for_update()
-                    ).first()
-                    is None
-                ):
+                rule_pk = _locked_rule(session, workspace, source_project, owner.connection_id)
+                if rule_pk is None:
                     raise _DeliveryStateMismatch
             self._lock_kind(session, workspace, destination, spec, now)
             payload = _compare_locked(
@@ -1366,7 +1364,8 @@ class SqlAlchemyBetaFactoryStore:
             return TransitionDeliveryResult(mismatch=True)
 
     def recount_delivery_backlog(self, project_id: str) -> RecountDeliveryBacklogResult:
-        """Repair only, never per poll: rebuild every destination count in one capped scan."""
+        """Repair only, never per poll: rebuild every destination count, reading its
+        receipts a primary-key page at a time under the destination's receipt lock."""
         destination = _project(project_id)
         if not self._gate(destination):
             return RecountDeliveryBacklogResult(gated=True)
@@ -1376,8 +1375,19 @@ class SqlAlchemyBetaFactoryStore:
 
         def write(session: Session) -> RecountDeliveryBacklogResult:
             self._lock_kind(session, workspace, destination, spec, now)
-            records = self._scan_delivery_records(session, workspace, destination)
-            counts = _open_counts(records)
+            counts: Counter[str] = Counter()
+            after = b""
+            # The receipt cap fills at most cap // PAGE_MAX pages; one more reads the empty end.
+            for _ in range(spec.cap // PAGE_MAX + 1):
+                records, next_page = self._scan_delivery_records(
+                    session, workspace, destination, after
+                )
+                counts.update(_open_counts(records))
+                if next_page is None:
+                    break
+                after = next_page
+            else:
+                raise BetaStoreError("Delivery receipts exceed their cap")
             backlog = _locked_delivery_backlog(session, workspace, destination, repair=True)
             sources = self._live_delivery_registry(session, workspace, backlog)
             self._put_delivery_doc(
@@ -1391,19 +1401,18 @@ class SqlAlchemyBetaFactoryStore:
             )
             return RecountDeliveryBacklogResult(recounted=True)
 
-        try:
-            return self._write_delivery("recount_delivery_backlog", write)
-        except _DeliveryRepairIncomplete:
-            return RecountDeliveryBacklogResult(incomplete=True)
+        return self._write_delivery("recount_delivery_backlog", write)
 
     def disconnect_connection_deliveries(
         self, project_id: str, connection_id: str
     ) -> DisconnectConnectionDeliveriesResult:
-        """Disconnect one connection atomically: cancel its open receipts and keep every
-        receipt.
+        """Disconnect a connection whose rule is gone: cancel its open receipts, a page of
+        receipts per transaction, and keep every receipt.
 
         Receipts are the destination's dedupe history, so a connection made again for the
-        same source doesn't deliver an occurrence twice.
+        same source doesn't deliver an occurrence twice. While the rule exists nothing is
+        written. The backlog drops the connection with the last page; until then it still
+        counts receipts already cancelled.
         """
         destination = _project(project_id)
         _key(DOC_KINDS["connection_rule"], connection_id)
@@ -1412,18 +1421,35 @@ class SqlAlchemyBetaFactoryStore:
         workspace, now = current_workspace_id(), int(self._clock())
         spec = DOC_KINDS["pending_delivery"]
         self._take_write(workspace, destination, "pending_delivery", spec)
+        backlog_pk = _doc_pk(
+            workspace, destination, DOC_KINDS["delivery_backlog"].code, b"backlog"
+        )
+        start = b""
 
-        def write(session: Session) -> DisconnectConnectionDeliveriesResult:
+        def write(session: Session) -> tuple[int, bytes | None] | None:
+            registry = _delivery_backlog(
+                _locked_payload(session, backlog_pk, lock=False), repair=True
+            )
+            source = _project(registry.project_by_connection.get(connection_id, destination))
+            # Lock the rule before the destination, as accept_page does.
+            if _locked_rule(session, workspace, source, connection_id) is not None:
+                return None
             self._lock_kind(session, workspace, destination, spec, now)
-            records = self._scan_delivery_records(session, workspace, destination)
+            # A locking read: the plain registry read above fixed a MySQL snapshot before
+            # the locks, and a plain scan would miss receipts an accept committed meanwhile.
+            records, next_page = self._scan_delivery_records(
+                session, workspace, destination, start, lock=True
+            )
             backlog = _locked_delivery_backlog(session, workspace, destination, repair=True)
             sources = {
                 key: value
                 for key, value in backlog.project_by_connection.items()
                 if key != connection_id
             }
-            counts = _open_counts(records)
-            invalidated = counts.pop(connection_id, 0)
+            counts = {
+                key: value for key, value in backlog.by_connection.items() if key != connection_id
+            }
+            invalidated = _open_counts(records)[connection_id]
             for record in records:
                 if record.connection_id == connection_id and record.state in OPEN_DELIVERY_STATES:
                     self._write_delivery_state(
@@ -1435,6 +1461,8 @@ class SqlAlchemyBetaFactoryStore:
                         DeliveryReason.ACCESS_UNAVAILABLE,
                         now,
                     )
+            if next_page is not None:
+                return invalidated, next_page
             self._put_delivery_doc(
                 session,
                 workspace,
@@ -1444,32 +1472,51 @@ class SqlAlchemyBetaFactoryStore:
                 now,
                 backlog.recounted(counts, sources),
             )
-            return DisconnectConnectionDeliveriesResult(disconnected=True, invalidated=invalidated)
+            return invalidated, None
 
-        try:
-            return self._write_delivery("disconnect_connection_deliveries", write)
-        except _DeliveryRepairIncomplete:
-            return DisconnectConnectionDeliveriesResult(incomplete=True)
+        invalidated = 0
+        while True:
+            batch = self._write_delivery("disconnect_connection_deliveries", write)
+            if batch is None:
+                return DisconnectConnectionDeliveriesResult(rule_present=True)
+            count, next_page = batch
+            invalidated += count
+            if next_page is None:
+                return DisconnectConnectionDeliveriesResult(
+                    disconnected=True, invalidated=invalidated
+                )
+            start = next_page
 
     def _scan_delivery_records(
-        self, session: Session, workspace: int, destination: str
-    ) -> list[PendingDelivery]:
+        self,
+        session: Session,
+        workspace: int,
+        destination: str,
+        after: bytes = b"",
+        *,
+        lock: bool = False,
+    ) -> tuple[list[PendingDelivery], bytes | None]:
+        """A primary-key page of *destination*'s receipts after *after*, and the key the next
+        page starts after, ``None`` on the last page; *lock* reads them ``FOR UPDATE``."""
         spec = DOC_KINDS["pending_delivery"]
-        rows = session.scalars(
-            select(_RAW_DOC_PAYLOAD)
+        query = (
+            select(SqlBetaFactoryDoc.doc_key, _RAW_DOC_PAYLOAD)
             .prefix_with(_HINT, dialect="mysql")
             .with_hint(SqlBetaFactoryDoc, "FORCE INDEX (PRIMARY)", "mysql")
             .where(
                 SqlBetaFactoryDoc.workspace_id == workspace,
                 SqlBetaFactoryDoc.project_id == destination,
                 SqlBetaFactoryDoc.kind == spec.code,
+                SqlBetaFactoryDoc.doc_key > after,
             )
-            .limit(spec.cap + 1)
-        ).all()
-        if len(rows) > spec.cap:
-            raise _DeliveryRepairIncomplete
-        payloads = _open_page(workspace, rows, max_decoded_bytes=spec.max_decoded_bytes)
-        return [_delivery_record(payload) for payload in payloads]
+            .order_by(SqlBetaFactoryDoc.doc_key)
+            .limit(PAGE_MAX)
+        )
+        rows = session.execute(query.with_for_update() if lock else query).all()
+        stored = [row[1] for row in rows]
+        payloads = _open_page(workspace, stored, max_decoded_bytes=spec.max_decoded_bytes)
+        last = rows[-1][0] if len(rows) == PAGE_MAX else None
+        return [_delivery_record(payload) for payload in payloads], last
 
     @staticmethod
     def _live_delivery_registry(
